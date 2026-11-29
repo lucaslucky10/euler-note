@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Claude API key (shared_prefs/claude.xml) stays on this tablet: it is not part of any backup. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="claude.xml" />
+</full-backup-content>

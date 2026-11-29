@@ -1,0 +1,19 @@
+# build output
+build/
+app/build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+
+# this machine only
+local.properties
+.idea/
+*.iml
+
+# signing keys and anything secret: never in the repository
+keystore.properties
+*.jks
+*.keystore
+*.pem
+.env

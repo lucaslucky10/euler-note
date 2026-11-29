@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Claude API key (shared_prefs/claude.xml) stays on this tablet: not in cloud backups, not in
+     a transfer to another device. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="claude.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="claude.xml" />
+    </device-transfer>
+</data-extraction-rules>
