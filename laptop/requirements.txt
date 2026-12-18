@@ -1,0 +1,8 @@
+# 오일러 노트 노트북 프로그램(host)에 필요한 Python 패키지 (Python 3.10 이상)
+aiohttp>=3.9
+PyMuPDF>=1.25
+Pillow>=10.0
+numpy>=1.26
+psutil>=5.9
+# 그림 배경 지우기의 "사진 속 사물" (없으면 종이 방식으로만 지워요)
+opencv-python-headless>=4.9

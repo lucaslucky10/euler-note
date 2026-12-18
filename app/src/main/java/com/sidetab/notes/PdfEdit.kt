@@ -18,7 +18,7 @@ object PdfEdit {
     sealed class What {
         /** an empty page before page `at` (at = page count: after the last one). `paper` = the page
          *  whose paper it gets (a ruled notebook: the same ruling), or -1 for a white page of `w` x `h`. */
-        class Insert(val at: Int, val paper: Int, val w: Float, val h: Float) : What()
+        class Insert(val at: Int, val paper: Int, val w: Float, val h: Float, val tpl: Paper? = null) : What()
         class Delete(val at: Int) : What()
         /** page `at` once more, right after itself */
         class Duplicate(val at: Int) : What()
@@ -37,8 +37,23 @@ object PdfEdit {
             val n = doc.numberOfPages
             when (what) {
                 is What.Insert -> {
-                    val page = if (what.paper in 0 until n) paperOf(doc.getPage(what.paper))
-                        else PDPage(PDRectangle(what.w.coerceIn(50f, 5000f), what.h.coerceIn(50f, 5000f)))
+                    val page = when {
+                        // a notebook: its paper drawn anew (a copy of a neighbouring page could carry ink that
+                        // was drawn into it, e.g. a "…_필기" copy of a notebook)
+                        what.tpl != null -> {
+                            val w = what.w.coerceIn(50f, 5000f); val h = what.h.coerceIn(50f, 5000f)
+                            PDPage(PDRectangle(w, h)).also { p ->
+                                val ops = what.tpl.pdfOps(w, h)
+                                if (ops.isNotEmpty()) {
+                                    val s = com.tom_roush.pdfbox.pdmodel.common.PDStream(doc)
+                                    s.createOutputStream(COSName.FLATE_DECODE).use { it.write(ops.toByteArray(Charsets.ISO_8859_1)) }
+                                    p.setContents(s)
+                                }
+                            }
+                        }
+                        what.paper in 0 until n -> paperOf(doc.getPage(what.paper))
+                        else -> PDPage(PDRectangle(what.w.coerceIn(50f, 5000f), what.h.coerceIn(50f, 5000f)))
+                    }
                     if (what.at >= n) doc.pages.add(page) else doc.pages.insertBefore(page, doc.getPage(what.at.coerceAtLeast(0)))
                     want = n + 1
                 }

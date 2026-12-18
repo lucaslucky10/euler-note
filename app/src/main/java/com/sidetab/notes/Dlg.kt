@@ -28,7 +28,7 @@ class Dlg(private val act: MainActivity, private val root: FrameLayout) {
     private val open = ArrayList<View>()
     private val main = Handler(Looper.getMainLooper())
     private var toastView: TextView? = null
-    private val toastHide = Runnable { toastView?.animate()?.alpha(0f)?.translationY(10 * dp)?.setDuration(220)?.withEndAction { toastView?.let { root.removeView(it) }; toastView = null } }
+    private val toastHide = Runnable { toastView?.let { t -> t.animate().alpha(0f).translationY(10 * dp).setDuration(220).withEndAction { root.removeView(t); if (toastView === t) toastView = null } } }
 
     val showing get() = open.isNotEmpty()
 
@@ -236,8 +236,10 @@ class Dlg(private val act: MainActivity, private val root: FrameLayout) {
         }
     }
 
-    /** A short message at the bottom that goes away by itself. */
-    fun toast(msg: String) {
+    fun hideToast() { main.removeCallbacks(toastHide); toastView?.let { root.removeView(it) }; toastView = null }
+
+    /** A short message at the bottom that goes away by itself; with `action`, a word to press in it ("되돌리기"). */
+    fun toast(msg: String, action: String? = null, run: () -> Unit = {}) {
         main.removeCallbacks(toastHide)
         toastView?.let { root.removeView(it) }
         val t = Ui.text(act, msg, 14.5f, Color.WHITE).apply {
@@ -245,10 +247,15 @@ class Dlg(private val act: MainActivity, private val root: FrameLayout) {
             setPadding((20 * dp).toInt(), (13 * dp).toInt(), (20 * dp).toInt(), (13 * dp).toInt())
             setLineSpacing(0f, 1.3f); alpha = 0f; translationY = 14 * dp; maxWidth = (root.width * 0.8f).toInt().coerceAtLeast((200 * dp).toInt())
         }
+        if (action != null) {          // the word is at the end, in a colour of its own; the whole message takes the press
+            t.text = android.text.SpannableStringBuilder(msg).append("      ").append(action, android.text.style.ForegroundColorSpan(0xFF8FB8FF.toInt()), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            t.isClickable = true
+            t.setOnClickListener { main.removeCallbacks(toastHide); root.removeView(t); if (toastView === t) toastView = null; run() }
+        }
         root.addView(t, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = (36 * dp).toInt() })
         toastView = t
         t.animate().alpha(1f).translationY(0f).setDuration(240).setInterpolator(Ui.EASE)
-        main.postDelayed(toastHide, (1800 + msg.length * 45L).coerceAtMost(6000))
+        main.postDelayed(toastHide, if (action != null) 6000L else (1800 + msg.length * 45L).coerceAtMost(6000))
     }
 }
 

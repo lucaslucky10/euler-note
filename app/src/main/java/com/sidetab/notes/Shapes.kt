@@ -380,20 +380,4 @@ object Shapes {
         return out
     }
 
-    /** Are these two strokes an "=" sign? Returns its box, or null. */
-    fun equalsSign(a: Stroke, b: Stroke): RectF? {
-        if (!a.isInk || !b.isInk || a.pg != b.pg || a.tool != "pen" || b.tool != "pen") return null
-        val p = a.bbox(); val q = b.bbox()
-        val wa = p[2] - p[0]; val wb = q[2] - q[0]; val ha = p[3] - p[1]; val hb = q[3] - q[1]
-        if (wa < 4 || wb < 4 || ha > 0.42f * wa + a.w || hb > 0.42f * wb + b.w) return null          // two flat dashes
-        if (wa / wb !in 0.45f..2.2f) return null
-        val over = min(p[2], q[2]) - max(p[0], q[0])
-        if (over < 0.5f * min(wa, wb)) return null
-        val gap = abs((p[1] + p[3]) / 2 - (q[1] + q[3]) / 2)
-        val wm = max(wa, wb)
-        if (gap < max(1.5f, 0.12f * wm) || gap > 1.1f * wm) return null
-        // each really is one stroke going across (not a zigzag)
-        for (s in listOf(a, b)) { var l = 0f; var k = 3; while (k < s.pts.size) { l += hypot(s.pts[k] - s.pts[k - 3], s.pts[k + 1] - s.pts[k - 2]); k += 3 }; if (l > 1.5f * (s.bbox()[2] - s.bbox()[0]) + 2) return null }
-        return RectF(min(p[0], q[0]), min(p[1], q[1]), max(p[2], q[2]), max(p[3], q[3]))
-    }
 }

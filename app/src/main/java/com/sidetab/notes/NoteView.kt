@@ -41,8 +41,6 @@ class NoteView(ctx: Context) : View(ctx) {
     var penDash = false                  // dotted / dashed pen
     var snapShapes = true                // hold the pen still at the end of a stroke: clean line / circle / rectangle
     var gestures = false                 // scribble over writing to erase it
-    var stabilize = 0.2f                 // 획 다듬기: 0 (off) .. 1; only with the even pen
-    var penEven = false                  // the pen draws one width (no pressure)
     var hlStraight = true                // the highlighter draws straight lines (level / upright when nearly so)
     var predict = true                   // the pen's line is drawn a few ms ahead of where the pen was last reported
     private var penT = 0L                // the time of the pen point being handled
@@ -51,7 +49,7 @@ class NoteView(ctx: Context) : View(ctx) {
         set(v) { field = v; invalidate() }
     var foundNow: Pair<Int, RectF>? = null
         set(v) { field = v; invalidate() }
-    /** every stroke the pen finished (for the math memo) */
+    /** every stroke the pen finished */
     var onStroke: ((Stroke) -> Unit)? = null
     var hlColor = "#ffd43b"; var hlWidth = 10f
     var pencilColor = "#e03131"; var pencilWidth = 1.6f
@@ -59,7 +57,7 @@ class NoteView(ctx: Context) : View(ctx) {
     var onPage: ((Int, Int) -> Unit)? = null
     var onSelection: ((RectF?) -> Unit)? = null
     var onPenButtonEraser: ((Boolean) -> Unit)? = null
-    /** the AI lasso's box changed (screen rectangle, or null when it is gone) */
+    /** the region lasso's box changed (screen rectangle, or null when it is gone) */
     var onRegion: ((RectF?) -> Unit)? = null
     private var region: RectF? = null        // page points
     private var regionPg = -1
@@ -97,9 +95,11 @@ class NoteView(ctx: Context) : View(ctx) {
      *  (bounding box only): joining new writing in redraws just them, not the whole page -- on a page
      *  of ~640 strokes a whole redraw was a frame of ~60 ms. They move into the page texture whenever
      *  that is made again (erasing, undo, a selection, another magnification, an edit from elsewhere),
-     *  or once RECENT_MAX are there. Only opaque pen ink: it looks the same in a layer of its own. */
+     *  or once RECENT_MAX are there and the pen has gone away. Only opaque pen ink: it looks the same in
+     *  a layer of its own. Kept in pieces of RECENT_PIECE strokes: joining one more stroke records only
+     *  the last piece again, so joining costs the same on a page that has been written on for an hour. */
     private class Recent(val node: RenderNode, val scale: Float) { val strokes = ArrayList<Stroke>(); var left = 0f; var top = 0f }
-    private val recents = HashMap<Int, Recent>()
+    private val recents = HashMap<Int, ArrayList<Recent>>()
     private val inkDirty = HashSet<Int>()
     private val fresh = ArrayList<Stroke>()          // written since the page's ink texture was made
     private val hidden = HashSet<String>()           // being moved / resized right now
@@ -113,17 +113,16 @@ class NoteView(ctx: Context) : View(ctx) {
     private val uiPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tmpPath = Path()
 
-    private val EVEN = 0.5f              // the pressure every point of an even pen's stroke gets (a medium line)
-
     // ---- what the pen / finger is doing ----
-    private sealed class Act {
+    sealed class Act {
         class Draw(val pg: Int, val tool: String, val color: String, val w: Float, val dash: Boolean = false) : Act() {
+            val ci = Stroke.parseColor(color)
             var pts = ArrayList<Float>(256); var snapped = false; var stillX = 0f; var stillY = 0f; var stillAt = 0L
             // after "draw and hold" made a clean shape: what it is, and where the pen was at that moment
             var fitKind = ""; var fx0 = 0f; var fy0 = 0f; var fx1 = 0f; var fy1 = 0f; var fpx = 0f; var fpy = 0f; var fitMoved = false
             var fitBase: FloatArray? = null       // the fitted shape as it was made (it grows and shrinks from this)
-            var stab: Stabilizer? = null
-            var even = false                      // one width: every point gets the same pressure
+            val id = Ids.stroke()                 // the stroke's name from the start: the laptop shows it while it is written
+            var sent = 0; var sentAt = 0L         // how much of it the laptop has
             var straight = false                  // a straight line from where the pen landed to where it is
             // the last few places the pen was reported at (page points) and when: for drawing a little ahead
             val hx = FloatArray(6); val hy = FloatArray(6); val ht = LongArray(6); var hn = 0
@@ -141,11 +140,14 @@ class NoteView(ctx: Context) : View(ctx) {
         class RSize(val corner: Int, val x0: Float, val y0: Float, val s: Float, val r0: RectF) : Act()
         class Move(val x0: Float, val y0: Float, val s: Float, val r0: RectF, val pw: Float, val ph: Float) : Act()
         class Scale(val start: Float, val ax: Float, val ay: Float) : Act()
-        class Laser(val l: LaserTrail) : Act()
+        /** g: the same trail on the page, for the laptop */
+        internal class Laser(val l: LaserTrail, val g: Draw?) : Act()
+        /** the pen came down on a problem's ✓ button: pressed if it comes up there too */
+        class Tap(val n: Int) : Act()
     }
 
     // ---- laser pointer: a red trail on the screen that fades away; nothing is saved (like the laptop's PDF app) ----
-    private class LaserTrail { val pts = ArrayList<Float>(128); var end = 0L }
+    internal class LaserTrail { val pts = ArrayList<Float>(128); var end = 0L }
     private val lasers = ArrayList<LaserTrail>()
     private val laserGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = 0xFFFF3C3C.toInt() }
     private val laserCore = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = 0xFFFF3B3B.toInt() }
@@ -186,6 +188,8 @@ class NoteView(ctx: Context) : View(ctx) {
     // =================================================================================== document
     private val watcher: (Set<Int>) -> Unit = { pages ->
         val h = doc?.hint
+        // a stroke that was growing here is finished: the real one takes its place
+        if (remotes.isNotEmpty()) doc?.let { d -> remotes.keys.removeAll { it in d.notes.strokes } }
         // a stroke just written in the other pane: drawn on top here too, folded in when the pen rests
         if (h != null) { fresh.add(h); removeCallbacks(foldRun); postDelayed(foldRun, 900); invalidate() } else pagesChanged(pages)
     }
@@ -198,7 +202,7 @@ class NoteView(ctx: Context) : View(ctx) {
 
     fun copyToolsFrom(o: NoteView) {
         penColor = o.penColor; penWidth = o.penWidth; penDash = o.penDash; snapShapes = o.snapShapes; gestures = o.gestures
-        stabilize = o.stabilize; penEven = o.penEven; hlStraight = o.hlStraight; predict = o.predict
+        hlStraight = o.hlStraight; predict = o.predict
         hlColor = o.hlColor; hlWidth = o.hlWidth; pencilColor = o.pencilColor; pencilWidth = o.pencilWidth
         eraserMode = o.eraserMode; eraserR = o.eraserR; debugNoRegion = o.debugNoRegion
         if (tool != o.tool) tool = o.tool
@@ -211,6 +215,7 @@ class NoteView(ctx: Context) : View(ctx) {
         tiles.values.forEach { it.bmp.recycle() }; tiles.clear()
         asked.clear(); inks.clear(); recents.clear(); inkDirty.clear(); fresh.clear(); hidden.clear()
         selIds.clear(); selPg = -1; act = null
+        examSpots = emptyList(); remotes.clear()
         doc = d
         d?.watchers?.add(watcher)
         d?.busyChecks?.add(busyCheck)
@@ -224,7 +229,22 @@ class NoteView(ctx: Context) : View(ctx) {
         invalidate()
     }
 
+    /** pages changed by someone else (the laptop, the other pane) while the pen was writing here */
+    private val laterDirty = HashSet<Int>()
+    private val laterRun = Runnable { flushLater() }
+    private fun flushLater() {
+        if (laterDirty.isEmpty()) return
+        if (penDown || penNear()) { removeCallbacks(laterRun); postDelayed(laterRun, 400); return }
+        val p = HashSet(laterDirty); laterDirty.clear()
+        pagesChanged(p)
+    }
+
     private fun pagesChanged(pages: Set<Int>) {
+        // an edit from elsewhere arriving while a stroke is being written here: its pages are drawn again
+        // once the pen has gone away (drawing a page again is a frame of up to ~100 ms on a full page,
+        // which stopped the stroke being written)
+        // (an edit from the laptop also waits while the pen hovers: it is about to write again)
+        if ((penDown && act is Act.Draw) || (doc?.fromRemote == true && (penDown || penNear()))) { laterDirty.addAll(pages); removeCallbacks(laterRun); postDelayed(laterRun, 400); return }
         // edits not made by the pen on this view (undo, remote, selection changes): rebuild those pages
         inkDirty.addAll(pages)
         fresh.removeAll { it.pg in pages }
@@ -232,6 +252,60 @@ class NoteView(ctx: Context) : View(ctx) {
         if (selIds.isEmpty() && selPg >= 0) { selPg = -1; onSelection?.invoke(null) }
         invalidate()
     }
+
+    /** Pictures that were missing have arrived (from the laptop): the pages with pictures are drawn
+     *  again, when the pen is not writing. */
+    private val picRun = Runnable { picturesArrived() }
+    fun picturesArrived() {
+        val d = doc ?: return
+        if (penDown || penNear()) { removeCallbacks(picRun); postDelayed(picRun, 600); return }
+        for (s in d.notes.strokes.values) if (s.tool == "img") inkDirty.add(s.pg)
+        invalidate()
+    }
+
+    // ---- problem book: a small ✓ button beside every problem (Exam) ----
+    /** a problem's button: its top right corner at (x, y) of page pg (page points); mark = "o" / "x" / null */
+    class ExamSpot(val n: Int, val pg: Int, val x: Float, val y: Float, val mark: String?)
+    var examSpots: List<ExamSpot> = emptyList()
+        set(v) { field = v; invalidate() }
+    var examButtons = true
+        set(v) { field = v; invalidate() }
+    /** a problem's button was pressed (its number) */
+    var onExamButton: ((Int) -> Unit)? = null
+    private val examRect = RectF()
+    private fun examRectOf(sp: ExamSpot): RectF? {
+        if (sp.pg !in tops.indices || doc == null) return null
+        val s = pageScale(sp.pg)
+        val right = pageX() + sp.x * s; val top = pageY(sp.pg) + sp.y * s
+        val w = 30 * dp; val h = 26 * dp
+        examRect.set(right - w, top + 2 * dp, right, top + 2 * dp + h)
+        return examRect
+    }
+    /** the problem whose button is at screen (x, y), or -1 */
+    private fun examAt(x: Float, y: Float): Int {
+        if (!examButtons || examSpots.isEmpty()) return -1
+        for (sp in examSpots) {
+            val r = examRectOf(sp) ?: continue
+            if (x >= r.left - 6 * dp && x <= r.right + 6 * dp && y >= r.top - 6 * dp && y <= r.bottom + 6 * dp) return sp.n
+        }
+        return -1
+    }
+    private fun drawExamButtons(c: Canvas, first: Int, last: Int) {
+        if (!examButtons || examSpots.isEmpty() || first < 0) return
+        uiPaint.pathEffect = null; uiPaint.textAlign = Paint.Align.CENTER
+        for (sp in examSpots) {
+            if (sp.pg < first || sp.pg > last) continue
+            val r = examRectOf(sp) ?: continue
+            val (bg, fg) = when (sp.mark) { "o" -> 0xFF2F9E44.toInt() to Color.WHITE; "x" -> 0xFFE03131.toInt() to Color.WHITE; else -> 0xF2FFFFFF.toInt() to 0xFF2F6FED.toInt() }
+            uiPaint.style = Paint.Style.FILL; uiPaint.color = 0x22000000; c.drawRoundRect(r.left, r.top + 1.5f * dp, r.right, r.bottom + 1.5f * dp, 9 * dp, 9 * dp, uiPaint)
+            uiPaint.color = bg; c.drawRoundRect(r, 9 * dp, 9 * dp, uiPaint)
+            if (sp.mark == null) { uiPaint.style = Paint.Style.STROKE; uiPaint.strokeWidth = 1.3f * dp; uiPaint.color = 0xFF2F6FED.toInt(); c.drawRoundRect(r, 9 * dp, 9 * dp, uiPaint) }
+            uiPaint.style = Paint.Style.FILL; uiPaint.color = fg; uiPaint.textSize = 15 * dp
+            c.drawText(if (sp.mark == "x") "✕" else "✓", r.centerX(), r.centerY() + 5.2f * dp, uiPaint)
+        }
+        uiPaint.textAlign = Paint.Align.LEFT
+    }
+    private var tapN = -1
 
     private var pendingPage = -1
     private fun applyPendingPage() {
@@ -287,6 +361,13 @@ class NoteView(ctx: Context) : View(ctx) {
     }
 
     /** the page at the screen height y, or -1 */
+    /** A rectangle of this view -> the page it is (mostly) on and where it is there (page points). */
+    fun toPage(r: RectF): Pair<Int, RectF>? {
+        val i = pageUnder((r.top + r.bottom) / 2); if (i < 0) return null
+        val s = pageScale(i); val sz = doc!!.pdf.sizes[i]
+        val q = RectF(((r.left - pageX()) / s).coerceIn(0f, sz[0]), ((r.top - pageY(i)) / s).coerceIn(0f, sz[1]), ((r.right - pageX()) / s).coerceIn(0f, sz[0]), ((r.bottom - pageY(i)) / s).coerceIn(0f, sz[1]))
+        return if (q.width() < 12 || q.height() < 8) null else i to q
+    }
     fun pageUnder(y: Float): Int = if (doc == null || tops.isEmpty()) -1 else pageAt(y)
 
     fun scrollToPage(i: Int) {
@@ -339,21 +420,40 @@ class NoteView(ctx: Context) : View(ctx) {
             val s = pageScale(i)
             tiles[i]?.let { t -> canvas.drawBitmap(t.bmp, null, RectF(px + t.clip.left * s, py + t.clip.top * s, px + t.clip.right * s, py + t.clip.bottom * s), bmpPaint) }
             // ink
-            val ink = inkFor(i, s)
+            val es = eSplit?.takeIf { it.pg == i && act is Act.Erase }
             canvas.save()
             canvas.clipRect(px, py, px + pw, py + ph)
             canvas.translate(px, py)
             canvas.save()
-            ink.region?.let { canvas.translate(it.left * s, it.top * s) }
-            canvas.scale(s / ink.scale, s / ink.scale)
-            canvas.drawRenderNode(ink.node)
-            recents[i]?.let { r ->
-                if (ink.region == null && abs(r.scale - ink.scale) < 0.001f) {
-                    canvas.translate(r.left * r.scale, r.top * r.scale); canvas.drawRenderNode(r.node)
-                }
+            if (es != null) {
+                // erasing on this page: the ink away from the eraser as it was, the ink near it drawn live
+                canvas.scale(s / es.scale, s / es.scale)
+                canvas.drawRenderNode(es.node)
+            } else {
+                val ink = inkFor(i, s)
+                ink.region?.let { canvas.translate(it.left * s, it.top * s) }
+                canvas.scale(s / ink.scale, s / ink.scale)
+                canvas.drawRenderNode(ink.node)
             }
             canvas.restore()
+            if (es == null) recents[i]?.let { rs ->
+                for (r in rs) {
+                    canvas.save(); canvas.scale(s / r.scale, s / r.scale)
+                    canvas.translate(r.left * r.scale, r.top * r.scale); canvas.drawRenderNode(r.node)
+                    canvas.restore()
+                }
+            }
             canvas.scale(s, s)
+            if (es != null) {
+                val z = es.zone; val list = d.notes.page(i)
+                for (pass in 0..2) for (st in list) {
+                    if (st.id in hidden) continue
+                    if ((pass == 0) != (st.tool == "cover") || (pass == 1) != (st.tool == "img")) continue
+                    val b = st.bbox()
+                    if (b[2] < z.left || b[0] > z.right || b[3] < z.top || b[1] > z.bottom) continue
+                    drawStroke(canvas, st, d)
+                }
+            }
             found[i]?.let { rs ->
                 uiPaint.style = Paint.Style.FILL; uiPaint.pathEffect = null
                 for (r in rs) { uiPaint.color = if (foundNow?.first == i && foundNow?.second == r) 0x88FF9F1A.toInt() else 0x55FFE14D; canvas.drawRect(r.left - 1, r.top - 1, r.right + 1, r.bottom + 1, uiPaint) }
@@ -371,8 +471,10 @@ class NoteView(ctx: Context) : View(ctx) {
             warmFirst = first; warmLast = last
             if (!warmPosted) { warmPosted = true; postDelayed(warmRun, 160) }
         }
+        drawExamButtons(canvas, first, last)
         drawOverlays(canvas)
         drawLasers(canvas)
+        if (remotes.isNotEmpty()) drawRemoteLasers(canvas)
         drawScrollBar(canvas)
         if (act == null && (selPg >= 0 || region != null)) {
             val key = sx * 31f + sy * 17f + zoom * 1013f + width
@@ -468,21 +570,6 @@ class NoteView(ctx: Context) : View(ctx) {
     /** A GPU texture for the page's ink, unless the page is magnified so far that it would be huge. */
     private fun layered(sz: FloatArray, s: Float) = sz[0] * s * sz[1] * s <= 16_000_000f
 
-    /** Everything written on page i (white patches, pictures, ink) onto a canvas in page points:
-     *  for writing the handwriting into a PDF (PdfExport). Main thread only (the pens are shared). */
-    fun drawPageInk(c: Canvas, i: Int) {
-        val d = doc ?: return
-        val list = d.notes.page(i)
-        for (st in list) if (st.tool == "cover") drawStroke(c, st, d)
-        for (st in list) if (st.tool == "img") {
-            val p = st.pts
-            val r = RectF(min(p[0], p[3]), min(p[1], p[4]), max(p[0], p[3]), max(p[1], p[4]))
-            val b = try { st.src?.let { android.graphics.BitmapFactory.decodeFile(Pictures.file(d, it).path) } } catch (e: Throwable) { null }
-            if (b != null) { c.drawBitmap(b, null, r, bmpPaint); b.recycle() }
-        }
-        for (st in list) if (st.isInk) drawStroke(c, st, d)
-    }
-
     private fun drawStroke(c: Canvas, s: Stroke, d: OpenDoc) {
         when (s.tool) {
             "cover" -> { val p = s.pts; c.drawRect(min(p[0], p[3]), min(p[1], p[4]), max(p[0], p[3]), max(p[1], p[4]), pagePaint) }
@@ -573,12 +660,10 @@ class NoteView(ctx: Context) : View(ctx) {
         c.drawPath(tmpPath, dashPaint)
     }
 
-    private fun drawLive(c: Canvas, page: Int) {
-        val a = act as? Act.Draw ?: return
-        if (a.pg != page || a.pts.size < 3) return
-        val p = (if (a.snapped) null else a.stab)?.withTip(a.pts) ?: a.pts      // up to where the pen really is
-        if (a.tool == "hl") {
-            hlPaint.color = Stroke.parseColor(a.color); hlPaint.alpha = 89; hlPaint.strokeWidth = a.w
+    /** A stroke that is not finished yet (here, or on the laptop). */
+    private fun drawGrowing(c: Canvas, p: ArrayList<Float>, tool: String, color: Int, w: Float, dash: Boolean) {
+        if (tool == "hl") {
+            hlPaint.color = color; hlPaint.alpha = 89; hlPaint.strokeWidth = w
             tmpPath.rewind(); tmpPath.moveTo(p[0], p[1])
             var k = 3
             while (k < p.size) { tmpPath.lineTo(p[k], p[k + 1]); k += 3 }
@@ -586,20 +671,122 @@ class NoteView(ctx: Context) : View(ctx) {
             c.drawPath(tmpPath, hlPaint)
             return
         }
-        if (a.dash) { drawDashed(c, p.toFloatArray(), p.size, Stroke.parseColor(a.color), a.w); return }
-        if (a.tool == "pencil") { drawPencil(c, Stroke.runsOf(p.toFloatArray(), p.size, a.w, "pencil"), Stroke.parseColor(a.color), a.w); return }
-        penPaint.color = Stroke.parseColor(a.color)
-        if (p.size == 3) { penPaint.strokeWidth = Stroke.pressureWidth(a.w, p[2], "pen"); c.drawLine(p[0], p[1], p[0] + 0.01f, p[1], penPaint); return }
+        if (dash) { drawDashed(c, p.toFloatArray(), p.size, color, w); return }
+        if (tool == "pencil") { drawPencil(c, Stroke.runsOf(p.toFloatArray(), p.size, w, "pencil"), color, w); return }
+        penPaint.color = color
+        if (p.size == 3) { penPaint.strokeWidth = Stroke.pressureWidth(w, p[2], "pen"); c.drawLine(p[0], p[1], p[0] + 0.01f, p[1], penPaint); return }
         var k = 0
         while (k + 5 < p.size) {
-            penPaint.strokeWidth = (Stroke.pressureWidth(a.w, p[k + 2], "pen") + Stroke.pressureWidth(a.w, p[k + 5], "pen")) / 2
+            penPaint.strokeWidth = (Stroke.pressureWidth(w, p[k + 2], "pen") + Stroke.pressureWidth(w, p[k + 5], "pen")) / 2
             c.drawLine(p[k], p[k + 1], p[k + 3], p[k + 4], penPaint)
             k += 3
         }
-        if (predict && penDown && !a.snapped && !a.straight) ahead(a)?.let { e ->
+    }
+
+    // ---- the stroke under the pen: what is written of it is kept in small textures of LIVE_PIECE
+    // segments each, so a frame draws only the last few segments anew. (Drawing every segment for every
+    // frame made a long stroke slower the longer it got: ~13 ms of the graphics chip per frame for a
+    // stroke of five seconds.)
+    private class LivePiece(val node: RenderNode, var left: Float, var top: Float)
+    private var livePts: ArrayList<Float>? = null
+    private val liveNodes = ArrayList<LivePiece>()
+    private val liveSpare = ArrayList<LivePiece>()
+    private var liveDone = 0               // points up to this one are in liveNodes
+    private var liveKey = 0L
+
+    private fun drawPenGrowing(c: Canvas, p: ArrayList<Float>, color: Int, w: Float, s: Float) {
+        val n = p.size / 3
+        val key = (color.toLong() * 31 + w.toRawBits()) * 31 + s.toRawBits()
+        if (p !== livePts || n <= liveDone || key != liveKey) { liveSpare.addAll(liveNodes); liveNodes.clear(); liveDone = 0; livePts = p; liveKey = key }
+        penPaint.color = color
+        // (never the last few points: the pen may still press harder on the last one)
+        while (n - 1 - liveDone >= LIVE_PIECE + 4) {
+            val i1 = liveDone + LIVE_PIECE
+            var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+            for (i in liveDone..i1) { val k = 3 * i; x0 = min(x0, p[k]); x1 = max(x1, p[k]); y0 = min(y0, p[k + 1]); y1 = max(y1, p[k + 1]) }
+            val pad = w + 2f
+            val pc = liveSpare.removeLastOrNull() ?: LivePiece(RenderNode("live"), 0f, 0f)
+            // whole pixels, so it lies where the line would have been drawn
+            pc.left = floor((x0 - pad) * s) / s; pc.top = floor((y0 - pad) * s) / s
+            val pw = ceil((x1 + pad - pc.left) * s).toInt().coerceAtLeast(1); val ph = ceil((y1 + pad - pc.top) * s).toInt().coerceAtLeast(1)
+            pc.node.setPosition(0, 0, pw, ph)
+            pc.node.setUseCompositingLayer(true, null)
+            val rc = pc.node.beginRecording(pw, ph)
+            try { rc.scale(s, s); rc.translate(-pc.left, -pc.top); segments(rc, p, liveDone, i1, w) } finally { pc.node.endRecording() }
+            liveNodes.add(pc); liveDone = i1
+        }
+        for (pc in liveNodes) { c.save(); c.translate(pc.left, pc.top); c.scale(1 / s, 1 / s); c.drawRenderNode(pc.node); c.restore() }
+        segments(c, p, liveDone, n - 1, w)
+    }
+    /** the pen's segments from point i0 to point i1 */
+    private fun segments(c: Canvas, p: ArrayList<Float>, i0: Int, i1: Int, w: Float) {
+        var prev = Stroke.pressureWidth(w, p[3 * i0 + 2], "pen")
+        for (i in i0 until i1) {
+            val k = 3 * i
+            val next = Stroke.pressureWidth(w, p[k + 5], "pen")
+            penPaint.strokeWidth = (prev + next) / 2
+            c.drawLine(p[k], p[k + 1], p[k + 3], p[k + 4], penPaint)
+            prev = next
+        }
+    }
+
+    private fun drawLive(c: Canvas, page: Int) {
+        for (r in remotes.values) if (r.pg == page && r.tool != "laser" && r.pts.size >= 3) drawGrowing(c, r.pts, r.tool, r.color, r.w, r.dash)
+        val a = act as? Act.Draw ?: return
+        if (a.pg != page || a.pts.size < 3) return
+        val p = a.pts
+        if (a.tool == "pen" && !a.dash && !a.snapped && !a.straight && p.size > 3) drawPenGrowing(c, p, a.ci, a.w, pageScale(page))
+        else drawGrowing(c, p, a.tool, a.ci, a.w, a.dash)
+        if (p.size > 3 && a.tool == "pen" && !a.dash && predict && penDown && !a.snapped && !a.straight) ahead(a)?.let { e ->
             val n = p.size
+            penPaint.color = a.ci
             penPaint.strokeWidth = Stroke.pressureWidth(a.w, p[n - 1], "pen")
             c.drawLine(p[n - 3], p[n - 2], p[n - 3] + e[0], p[n - 2] + e[1], penPaint)
+        }
+    }
+
+    // ---- what is being written on the laptop right now, and what is written here told to it ----
+    /** the stroke under the pen grew (false) or ended without becoming writing (true) */
+    var onLive: ((Act.Draw, Boolean) -> Unit)? = null
+    private class Growing(val pg: Int, val tool: String, val color: Int, val w: Float, val dash: Boolean) { val pts = ArrayList<Float>(256); var at = 0L; var ended = 0L }
+    private val remotes = LinkedHashMap<String, Growing>()
+    private val remoteSweep = Runnable { sweepRemotes() }
+    private fun sweepRemotes() {
+        // (a stroke whose end never came, after the link broke)
+        val now = SystemClock.uptimeMillis()
+        if (remotes.values.removeAll { now - it.at > 8000 || (it.ended != 0L && now - it.ended > LASER_FADE_MS) }) invalidate()
+        if (remotes.isNotEmpty()) postDelayed(remoteSweep, 1000)
+    }
+    fun remoteLive(m: org.json.JSONObject) {
+        val id = m.optString("id")
+        if (m.optInt("end") == 1) {
+            val g = remotes[id] ?: return
+            if (g.tool == "laser") g.ended = SystemClock.uptimeMillis() else remotes.remove(id)
+            invalidate(); return
+        }
+        val a = m.optJSONArray("pts") ?: return
+        val g = remotes.getOrPut(id) { Growing(m.optInt("pg"), m.optString("tool", "pen"), Stroke.parseColor(m.optString("c")), m.optDouble("w", 1.0).toFloat(), m.optBoolean("d") || m.optInt("d") == 1) }
+        val from = m.optInt("i", g.pts.size)
+        if (from > g.pts.size) return                          // (a part is missing: the whole stroke follows at its end)
+        while (g.pts.size > from) g.pts.removeAt(g.pts.size - 1)
+        for (k in 0 until a.length()) g.pts.add(a.optDouble(k).toFloat())
+        g.at = SystemClock.uptimeMillis()
+        removeCallbacks(remoteSweep); postDelayed(remoteSweep, 1000)
+        invalidate()
+    }
+    private fun drawRemoteLasers(c: Canvas) {
+        val now = SystemClock.uptimeMillis()
+        for (g in remotes.values) {
+            if (g.tool != "laser" || g.pts.size < 6 || g.pg !in tops.indices) continue
+            val f = if (g.ended == 0L) 1f else (1f - (now - g.ended) / LASER_FADE_MS.toFloat()).coerceIn(0f, 1f)
+            val s = pageScale(g.pg); val x0 = pageX(); val y0 = pageY(g.pg)
+            tmpPath.rewind(); tmpPath.moveTo(x0 + g.pts[0] * s, y0 + g.pts[1] * s)
+            var k = 3
+            while (k + 1 < g.pts.size) { tmpPath.lineTo(x0 + g.pts[k] * s, y0 + g.pts[k + 1] * s); k += 3 }
+            laserGlow.strokeWidth = 7.5f * dp; laserGlow.alpha = (89 * f).toInt()
+            laserCore.strokeWidth = 2.6f * dp; laserCore.alpha = (255 * f).toInt()
+            c.drawPath(tmpPath, laserGlow); c.drawPath(tmpPath, laserCore)
+            if (g.ended != 0L) postInvalidateOnAnimation()
         }
     }
 
@@ -801,7 +988,7 @@ class NoteView(ctx: Context) : View(ctx) {
             val have = bmps[i]?.scale ?: 0f
             if ((have < want * 0.8f || have > want * 1.6f) && asked[i] != want) {
                 asked[i] = want
-                d.pdf.render(i, want, null, { g == gen && asked[i] == want }) { b ->
+                d.pdf.render(i, want, null, { g == gen && asked[i] == want }, gpu = true) { b ->
                     if (g != gen) { b.recycle(); return@render }
                     bmps.put(i, PageBmp(b, want))?.bmp?.recycle()
                     invalidate()
@@ -820,7 +1007,7 @@ class NoteView(ctx: Context) : View(ctx) {
                         val key = -(s * 1000 + clip.left + clip.top * 7)
                         if (asked[1000 + i] != key) {
                             asked[1000 + i] = key
-                            d.pdf.render(i, s, clip, { g == gen && asked[1000 + i] == key }) { b ->
+                            d.pdf.render(i, s, clip, { g == gen && asked[1000 + i] == key }, gpu = true) { b ->
                                 if (g != gen) { b.recycle(); return@render }
                                 tiles.put(i, Tile(b, s, clip))?.bmp?.recycle()
                                 invalidate()
@@ -850,31 +1037,56 @@ class NoteView(ctx: Context) : View(ctx) {
         }
         invalidate()
     }
+    /** the pen is over the screen, or was a moment ago: about to write again */
+    private fun penNear() = SystemClock.uptimeMillis() - penSeen < FOLD_AWAY_MS
+
     private fun foldFresh() {
         if (fresh.isEmpty()) return
         // Joining the new strokes into the page's texture draws the whole page again: on a page with
         // ~640 strokes that held this thread and the renderer for 100-140 ms, and when it fell on the
         // next stroke (writing on after a pause of about a second) the start of that stroke stood
-        // still. So not while the pen is on the screen, nor while it hovers over it (penSeen: about to
-        // write again) -- once it has gone away. Many waiting strokes are joined anyway (each one is
-        // drawn on its own every frame until then), but never in the middle of a stroke.
-        val near = SystemClock.uptimeMillis() - penSeen < FOLD_AWAY_MS
+        // still. So the page itself is never drawn again while the pen is on the screen or hovers over
+        // it (penSeen: about to write again) -- only once it has gone away. Meanwhile new strokes go
+        // into the small recent-strokes pieces (a few ms), or, where they cannot (a highlighter, a
+        // pencil), stay drawn one by one.
+        val near = penNear()
         if (penDown || (near && fresh.size < FOLD_MAX_FRESH)) { removeCallbacks(foldRun); postDelayed(foldRun, 400); return }
         val d = doc ?: return
+        val wait = ArrayList<Stroke>()
         for (pg in fresh.map { it.pg }.toSet()) {
             val mine = fresh.filter { it.pg == pg && d.notes.strokes[it.id] === it }
+            if (mine.isEmpty()) continue
             val ink = inks[pg]
-            val r = recents[pg]
-            // into the page's recent-strokes texture if it can be; else the page is made again
-            val ok = ink != null && ink.region == null && pg !in inkDirty && (r == null || abs(r.scale - ink.scale) < 0.001f) &&
-                mine.all { plainInk(it) } && (r?.strokes?.size ?: 0) + mine.size <= RECENT_MAX
-            if (!ok) { inkDirty.add(pg); continue }
-            val rec = r ?: Recent(RenderNode("recent$pg"), ink!!.scale).also { recents[pg] = it }
-            rec.strokes.addAll(mine)
-            recordRecent(rec, d)
+            val rs = recents[pg]
+            val had = rs?.sumOf { it.strokes.size } ?: 0
+            // into the page's recent-strokes pieces if it can be; else the page is made again (pen away)
+            val ok = ink != null && pg !in inkDirty && (rs.isNullOrEmpty() || abs(rs[0].scale - ink.scale) < 0.001f) &&
+                mine.all { plainInk(it) } && (near || had + mine.size <= RECENT_MAX)
+            if (!ok) { if (near) wait.addAll(mine) else inkDirty.add(pg); continue }
+            val sc = ink!!.scale
+            val list = rs ?: ArrayList<Recent>().also { recents[pg] = it }
+            var last = list.lastOrNull()
+            val into = HashSet<Recent>()
+            for (st in mine) {
+                if (!fits(listOf(st), sc)) { if (near) wait.add(st) else inkDirty.add(pg); continue }
+                // a new piece when the last is full, or would grow too large a texture with this stroke
+                val prev = last
+                val tgt = if (prev == null || prev.strokes.size >= RECENT_PIECE || !fits(prev.strokes + st, sc)) Recent(RenderNode("recent$pg"), sc).also { list.add(it) } else prev
+                tgt.strokes.add(st); into.add(tgt); last = tgt
+            }
+            if (pg !in inkDirty) for (r in into) recordRecent(r, d)
         }
-        fresh.clear()
+        fresh.clear(); fresh.addAll(wait)
+        if (wait.isNotEmpty()) { removeCallbacks(foldRun); postDelayed(foldRun, 400) }
         invalidate()
+    }
+
+    /** strokes small enough together for a texture of their own at this scale (magnified a lot, a stroke
+     *  across the page would be a huge one) */
+    private fun fits(l: List<Stroke>, sc: Float): Boolean {
+        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+        for (st in l) { val b = st.bbox(); x0 = min(x0, b[0]); y0 = min(y0, b[1]); x1 = max(x1, b[2]); y1 = max(y1, b[3]) }
+        return (x1 - x0 + 4) * sc * (y1 - y0 + 4) * sc <= 8_000_000f
     }
 
     private fun plainInk(st: Stroke) = st.isInk && st.tool != "hl" && st.tool != "pencil" && (st.color ushr 24) == 0xFF
@@ -977,17 +1189,19 @@ class NoteView(ctx: Context) : View(ctx) {
                 if (sbDrag) { scrollBarTo(ev.y); return true }
                 // the side button pressed after the pen landed: what was being written becomes erasing
                 val a = act
-                if (a is Act.Draw && (ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) { act = null; startErase(ev.x, ev.y, d) }
+                if (a is Act.Draw && (ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) { onLive?.invoke(a, true); act = null; startErase(ev.x, ev.y, d) }
                 for (h in 0 until ev.historySize) { penT = ev.getHistoricalEventTime(h); penPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h), d) }
                 penT = ev.eventTime
                 if (perf) perfLag.add(SystemClock.uptimeMillis() - ev.eventTime)
                 penPoint(ev.x, ev.y, ev.pressure, d)
+                (act as? Act.Draw)?.let { onLive?.invoke(it, false) }
                 invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 penDown = false
                 if (sbDrag) { sbDrag = false; settleSoon(); invalidate(); return true }
                 val t0 = if (perf) System.nanoTime() else 0L
+                if (act is Act.Tap) { lastPenX = ev.x; lastPenY = ev.y }
                 finishPen(d)
                 if (perf) perfReport((System.nanoTime() - t0) / 1000)
                 cursorOn = false
@@ -1000,9 +1214,10 @@ class NoteView(ctx: Context) : View(ctx) {
     private fun startPen(ev: MotionEvent, tt: Int, d: OpenDoc) {
         val x = ev.x; val y = ev.y
         if (wantsEraser(ev, tt)) { startErase(x, y, d); return }
+        examAt(x, y).let { n -> if (n >= 0) { lastPenX = x; lastPenY = y; act = Act.Tap(n); return } }
         if (tool == "laser") {
             val l = LaserTrail().also { it.pts.add(x); it.pts.add(y) }
-            lasers.add(l); act = Act.Laser(l); invalidate()
+            lasers.add(l); act = Act.Laser(l, pageAt(y).takeIf { it >= 0 }?.let { Act.Draw(it, "laser", "#ff3b3b", 2f) }); invalidate()
             return
         }
         if (tool == "ailasso") {
@@ -1082,10 +1297,6 @@ class NoteView(ctx: Context) : View(ctx) {
             else -> Act.Draw(pg, "pen", penColor, penWidth, penDash)
         }
         if (tool == "hl" && hlStraight) (act as Act.Draw).straight = true
-        if (tool == "pen" && penEven) (act as Act.Draw).let { a ->
-            a.even = true
-            if (stabilize > 0.005f) a.stab = Stabilizer(stabilize.coerceAtMost(1f), dp / pageScale(pg))
-        }
         penT = ev.eventTime
         penPoint(x, y, ev.pressure, d)
         invalidate()
@@ -1125,7 +1336,9 @@ class NoteView(ctx: Context) : View(ctx) {
         invalidate()
     }
 
+    private var lastPenX = 0f; private var lastPenY = 0f
     private fun penPoint(x: Float, y: Float, pressure: Float, d: OpenDoc) {
+        lastPenX = x; lastPenY = y
         when (val a = act) {
             is Act.Draw -> {
                 val s = pageScale(a.pg)
@@ -1143,17 +1356,15 @@ class NoteView(ctx: Context) : View(ctx) {
                     a.stillX = px; a.stillY = py; a.stillAt = SystemClock.uptimeMillis()
                     removeCallbacks(snapRun); postDelayed(snapRun, 520)
                 }
-                val pr = if (a.even) EVEN else pressure
-                a.stab?.let { it.feed(px, py, pr.coerceIn(0.02f, 1f), penT, a.pts); return }
                 val n = a.pts.size
                 if (n >= 3 && hypot(px - a.pts[n - 3], py - a.pts[n - 2]) < 0.12f) {
-                    if (pr > a.pts[n - 1]) a.pts[n - 1] = pr      // resting: keep the firmest touch
+                    if (pressure > a.pts[n - 1]) a.pts[n - 1] = pressure      // resting: keep the firmest touch
                     return
                 }
-                a.pts.add(px); a.pts.add(py); a.pts.add(pr.coerceIn(0.02f, 1f))
+                a.pts.add(px); a.pts.add(py); a.pts.add(pressure.coerceIn(0.02f, 1f))
             }
             is Act.Erase -> { cursorX = x; cursorY = y; eraseAt(a, x, y, d) }
-            is Act.Laser -> { val p = a.l.pts; if (hypot(x - p[p.size - 2], y - p[p.size - 1]) > 0.8f * dp) { p.add(x); p.add(y) } }
+            is Act.Laser -> { val p = a.l.pts; if (hypot(x - p[p.size - 2], y - p[p.size - 1]) > 0.8f * dp) { p.add(x); p.add(y); a.g?.let { g -> val s = pageScale(g.pg); g.pts.add((x - pageX()) / s); g.pts.add((y - pageY(g.pg)) / s); g.pts.add(0.5f); onLive?.invoke(g, false) } } }
             is Act.Lasso -> { val n = a.pts.size; if (hypot(x - a.pts[n - 2], y - a.pts[n - 1]) > 2 * dp) { a.pts.add(x); a.pts.add(y) } }
             is Act.RMove -> region?.let { r ->
                 val sz = d.pdf.sizes[regionPg]
@@ -1210,6 +1421,7 @@ class NoteView(ctx: Context) : View(ctx) {
                 for (sp in floatArrayOf(0f, 30f, 45f, 60f, 90f, 120f, 135f, 150f, 180f, 210f, 225f, 240f, 270f, 300f, 315f, 330f, 360f)) if (abs(best - sp) < 3f) best = sp
                 selRot = best % 360f
             }
+            is Act.Tap -> {}
             null -> {}
         }
     }
@@ -1219,17 +1431,17 @@ class NoteView(ctx: Context) : View(ctx) {
     private fun finishPen(d: OpenDoc) {
         val a = act; act = null
         when (a) {
+            is Act.Tap -> { if (examAt(lastPenX, lastPenY) == a.n) { performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); onExamButton?.invoke(a.n) } }
             is Act.Draw -> {
                 removeCallbacks(snapRun)
-                if (!a.snapped) a.stab?.finish(a.pts)
-                if (a.pts.size < 3) return
+                if (a.pts.size < 3) { onLive?.invoke(a, true); return }
                 val arr = a.pts.toFloatArray()
                 if (gestures && a.tool == "pen" && !a.snapped) {
                     // scribbling back and forth over writing strikes it out
                     val hit = Shapes.scribbleTargets(arr, d.notes.page(a.pg), null)
-                    if (hit.isNotEmpty()) { d.doOps(listOf(Op.Del(hit.map { it.id })), listOf(Op.Add(hit))); return }
+                    if (hit.isNotEmpty()) { onLive?.invoke(a, true); d.doOps(listOf(Op.Del(hit.map { it.id })), listOf(Op.Add(hit))); return }
                 }
-                val s = Stroke(Ids.stroke(), a.pg, a.tool, a.color, a.w, arr, Ids.z(), 0L, null, a.dash)
+                val s = Stroke(a.id, a.pg, a.tool, a.color, a.w, arr, Ids.z(), 0L, null, a.dash)
                 // straight onto the notes (no page rebuild: it is drawn on top until the pen rests)
                 d.quiet = watcher; d.hint = s
                 try { d.doOps(listOf(Op.Add(listOf(s))), listOf(Op.Del(listOf(s.id)))) } finally { d.quiet = null; d.hint = null }
@@ -1238,6 +1450,7 @@ class NoteView(ctx: Context) : View(ctx) {
                 onStroke?.invoke(s)
             }
             is Act.Erase -> {
+                eSplit?.let { inkDirty.add(it.pg) }; eSplit = null
                 if (a.deleted.isEmpty() && a.added.isEmpty()) return
                 // the strokes are already gone from the notes (erased live); record it as one undo step
                 val del = a.deleted.values.toList(); val add = a.added.values.toList()
@@ -1252,7 +1465,7 @@ class NoteView(ctx: Context) : View(ctx) {
                 del.forEach { inkDirty.add(it.pg) }
             }
             is Act.Lasso -> if (a.ai) finishRegion(a, d) else finishLasso(a, d)
-            is Act.Laser -> { a.l.end = SystemClock.uptimeMillis(); invalidate() }
+            is Act.Laser -> { a.l.end = SystemClock.uptimeMillis(); a.g?.let { onLive?.invoke(it, true) }; invalidate() }
             is Act.RMove, is Act.RSize -> onRegion?.invoke(regionScreen())
             is Act.EndDrag -> {
                 val pv = endPreview; endPreview = null
@@ -1276,6 +1489,38 @@ class NoteView(ctx: Context) : View(ctx) {
     }
 
     // ---- eraser ----
+    /** While erasing: the page's ink split in two -- everything away from the eraser recorded once
+     *  (node), and what lies in `zone` (page points) drawn live every frame. Recording the whole page
+     *  again for every move of the eraser took ~40 ms a frame on a page of ~1300 strokes. */
+    private class EraseSplit(val pg: Int, val zone: RectF, val node: RenderNode, val scale: Float)
+    private var eSplit: EraseSplit? = null
+
+    private fun splitFor(pg: Int, ax: Float, ay: Float, bx: Float, by: Float, d: OpenDoc): EraseSplit? {
+        val sz = d.pdf.sizes[pg]; val s = pageScale(pg)
+        if (!layered(sz, s) || debugNoRegion || zooming) return null
+        val m = max(120f, 260 * dp / s)
+        val zone = RectF(min(ax, bx) - m, min(ay, by) - m, max(ax, bx) + m, max(ay, by) + m)
+        val node = eSplit?.node ?: RenderNode("erase")
+        val w = ceil(sz[0] * s).toInt().coerceAtLeast(1); val h = ceil(sz[1] * s).toInt().coerceAtLeast(1)
+        node.setPosition(0, 0, w, h)
+        val list = d.notes.page(pg)
+        node.setUseCompositingLayer(list.isNotEmpty(), null)
+        val rc = node.beginRecording(w, h)
+        try {
+            rc.scale(s, s)
+            for (pass in 0..2) for (st in list) {
+                if (st.id in hidden) continue
+                if ((pass == 0) != (st.tool == "cover") || (pass == 1) != (st.tool == "img")) continue
+                val b = st.bbox()
+                if (!(b[2] < zone.left || b[0] > zone.right || b[3] < zone.top || b[1] > zone.bottom)) continue      // near: drawn live
+                drawStroke(rc, st, d)
+            }
+        } finally { node.endRecording() }
+        // (what was shown for this page so far is made again once the erasing ends)
+        inkDirty.add(pg); fresh.removeAll { it.pg == pg }; recents.remove(pg)
+        return EraseSplit(pg, zone, node, s)
+    }
+
     private fun eraseAt(a: Act.Erase, x: Float, y: Float, d: OpenDoc) {
         val pg = pageAt(y); if (pg < 0) return
         val s = pageScale(pg)
@@ -1283,6 +1528,13 @@ class NoteView(ctx: Context) : View(ctx) {
         val r = eraserR * dp * 0.75f / s
         val x0: Float; val y0: Float
         if (a.lastPg == pg) { x0 = a.lx; y0 = a.ly } else { x0 = px; y0 = py }
+        // the eraser's way from (x0, y0) to (px, py) must lie well inside the live zone: else a new split
+        val es0 = eSplit
+        val reach0 = r + 8f
+        if (es0 == null || es0.pg != pg || abs(es0.scale - s) > 0.001f ||
+            min(x0, px) - reach0 < es0.zone.left || max(x0, px) + reach0 > es0.zone.right || min(y0, py) - reach0 < es0.zone.top || max(y0, py) + reach0 > es0.zone.bottom) {
+            eSplit = splitFor(pg, x0, y0, px, py, d)
+        }
         a.lastPg = pg; a.lx = px; a.ly = py
         val bx0 = min(x0, px) - r; val bx1 = max(x0, px) + r; val by0 = min(y0, py) - r; val by1 = max(y0, py) + r
         var changed = false
@@ -1332,6 +1584,7 @@ class NoteView(ctx: Context) : View(ctx) {
             }
         }
         if (changed) { inkDirty.add(pg); fresh.removeAll { it.pg == pg } }
+        // (with a split, the page is not recorded again now: its far part is unchanged, the near part is drawn live)
     }
     private fun drop(a: Act.Erase, st: Stroke, d: OpenDoc) {
         if (a.added.remove(st.id) == null) a.deleted[st.id] = st
@@ -1385,7 +1638,7 @@ class NoteView(ctx: Context) : View(ctx) {
         onSelection?.invoke(selBoxScreen())
     }
 
-    // ---- AI lasso: everything inside the loop, as it looks ----
+    // ---- the region lasso: a part of the page, everything inside the loop, as it looks ----
     private fun finishRegion(a: Act.Lasso, d: OpenDoc) {
         val s = pageScale(a.pg); val px = pageX(); val py = pageY(a.pg); val sz = d.pdf.sizes[a.pg]
         var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
@@ -1403,19 +1656,6 @@ class NoteView(ctx: Context) : View(ctx) {
         return RectF(px + r.left * s, py + r.top * s, px + r.right * s, py + r.bottom * s)
     }
     fun clearRegion() { if (region != null) { region = null; regionPg = -1; onRegion?.invoke(null); invalidate() } }
-    /** A picture of the AI lasso's box and where an answer should go (just under it). */
-    fun regionPicture(cb: (Bitmap?, Triple<Int, Float, Float>?) -> Unit) {
-        val r = region; val b = regionScreen()
-        if (r == null || b == null) { cb(null, null); return }
-        val pg = regionPg
-        val keep = region; region = null; invalidate()          // without the frame in the picture
-        postDelayed({
-            snapshot(android.graphics.Rect(b.left.toInt() - 6, b.top.toInt() - 6, b.right.toInt() + 6, b.bottom.toInt() + 6)) { bmp ->
-                region = keep; invalidate()
-                cb(bmp, Triple(pg, r.left, r.bottom + 10))
-            }
-        }, 60)
-    }
 
     private fun hideSelection(on: Boolean) {
         hidden.clear()
@@ -1453,12 +1693,11 @@ class NoteView(ctx: Context) : View(ctx) {
     private fun trySnap() {
         val a = act as? Act.Draw ?: return
         if (a.snapped || !penDown || SystemClock.uptimeMillis() - a.stillAt < 500) return
-        val drawn = a.stab?.withTip(a.pts) ?: a.pts
         var curve = false
         // a line, circle, rectangle ...; anything else that is large enough: the same curve, drawn cleanly
-        val shape = Shapes.recognize(drawn) ?: (if (a.tool == "hl") null else CurveFit.fit(drawn))?.also { curve = true } ?: return
+        val shape = Shapes.recognize(a.pts) ?: (if (a.tool == "hl") null else CurveFit.fit(a.pts))?.also { curve = true } ?: return
         if (a.tool == "hl" && shape.size != 6) return
-        a.pts = ArrayList(shape.toList()); a.snapped = true
+        a.pts = ArrayList(shape.toList()); a.snapped = true; a.sent = 0; a.sentAt = 0L
         a.fitKind = if (curve) "curve" else if (shape.size == 6) "line" else "shape"
         a.fitBase = shape
         var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
@@ -1557,7 +1796,7 @@ class NoteView(ctx: Context) : View(ctx) {
         d.doOps(listOf(Op.Add(listOf(n))), listOf(Op.Add(listOf(o.copy()))))
     }
 
-    // ---- the AI lasso's box: lift that part of the PDF out as a picture, or paint it white ----
+    // ---- the region lasso's box: lift that part of the PDF out as a picture, or paint it white ----
     fun regionLift(wipeOnly: Boolean, done: (Boolean) -> Unit) {
         val d = doc ?: return done(false)
         val r = region ?: return done(false)
@@ -1590,13 +1829,16 @@ class NoteView(ctx: Context) : View(ctx) {
         }
     }
 
-    // ---- helpers for the math memo ----
-    fun pageRectToScreen(pg: Int, r: RectF): RectF {
-        val s = pageScale(pg); val px = pageX(); val py = pageY(pg)
-        return RectF(px + r.left * s, py + r.top * s, px + r.right * s, py + r.bottom * s)
+    // ---- helpers ----
+    /** The part of this view that shows paper (the pages in view, between the grey margins). */
+    fun paperOnScreen(): RectF? {
+        val d = doc ?: return null
+        if (tops.isEmpty() || width == 0 || height == 0) return null
+        val pg = cur.coerceIn(0, tops.size - 1); val n = tops.size - 1
+        val l = pageX(); val w = d.pdf.sizes[pg][0] * pageScale(pg)
+        val r = RectF(max(0f, l), max(0f, pageY(0)), min(width.toFloat(), l + w), min(height.toFloat(), pageY(n) + hs[n] * zoom))
+        return if (r.width() > 40 && r.height() > 40) r else null
     }
-    /** Strokes straight onto a page at their own coordinates (one undo step). */
-    fun addStrokes(list: List<Stroke>) { val d = doc ?: return; if (list.isNotEmpty()) d.doOps(listOf(Op.Add(list)), listOf(Op.Del(list.map { it.id }))) }
 
     fun clearSelection() {
         if (selIds.isEmpty() && selPg < 0) return
@@ -1647,8 +1889,34 @@ class NoteView(ctx: Context) : View(ctx) {
         }
     }
 
+    /** two fingers tapped together: undo; three: redo (like other note apps) */
+    var onFingerTap: ((Int) -> Unit)? = null
+    private var ftStart = 0L; private var ftMax = 0; private var ftMoved = false; private var ftZoom = 1f; private var ftSx = 0f; private var ftSy = 0f
+    private val ftX = FloatArray(5); private val ftY = FloatArray(5)
+
     private fun fingerEvent(ev: MotionEvent): Boolean {
         if (doc == null) return true
+        // a quick tap of several fingers (no scrolling, no pinching): undo / redo
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { ftStart = ev.eventTime; ftMax = 1; ftMoved = false; ftZoom = zoom; ftSx = sx; ftSy = sy; ftX[0] = ev.x; ftY[0] = ev.y }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                ftMax = max(ftMax, ev.pointerCount)
+                val k = ev.actionIndex; val id = ev.getPointerId(k)
+                if (id in 0..4) { ftX[id] = ev.getX(k); ftY[id] = ev.getY(k) }
+            }
+            MotionEvent.ACTION_MOVE -> for (k in 0 until ev.pointerCount) {
+                val id = ev.getPointerId(k)
+                if (id in 0..4 && hypot(ev.getX(k) - ftX[id], ev.getY(k) - ftY[id]) > 18 * dp) ftMoved = true
+            }
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_UP && ftMax >= 2 && !ftMoved && ev.eventTime - ftStart < 320 && abs(zoom - ftZoom) < 0.02f) {
+            val n = ftMax; ftMax = 0
+            // (undo the little scroll / zoom the fingers may have made)
+            zoom = ftZoom; sx = ftSx; sy = ftSy; clampScroll(); scroller.forceFinished(true)
+            endFingers(); invalidate()
+            onFingerTap?.invoke(n)
+            return true
+        }
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 scroller.forceFinished(true)
@@ -1658,7 +1926,9 @@ class NoteView(ctx: Context) : View(ctx) {
                 }
                 vt?.recycle(); vt = VelocityTracker.obtain(); vt?.addMovement(ev)
                 fingers = 1; gx = ev.x; gy = ev.y
-                lpX = ev.x; lpY = ev.y; removeCallbacks(longRun); postDelayed(longRun, 480)
+                lpX = ev.x; lpY = ev.y; removeCallbacks(longRun)
+                tapN = examAt(ev.x, ev.y)
+                if (tapN < 0) postDelayed(longRun, 480)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (sbDrag) return true
@@ -1694,6 +1964,10 @@ class NoteView(ctx: Context) : View(ctx) {
             }
             MotionEvent.ACTION_UP -> {
                 if (sbDrag) { sbDrag = false; fingers = 0; settleSoon(); invalidate(); return true }
+                if (tapN >= 0 && fingers == 1 && !zooming && hypot(ev.x - lpX, ev.y - lpY) < 12 * dp && examAt(ev.x, ev.y) == tapN) {
+                    val n = tapN; tapN = -1; endFingers(); onExamButton?.invoke(n); return true
+                }
+                tapN = -1
                 val v = vt
                 if (v != null && fingers == 1 && !zooming) {
                     v.computeCurrentVelocity(1000)
@@ -1740,30 +2014,6 @@ class NoteView(ctx: Context) : View(ctx) {
         return (min(width.toFloat(), pageX() + baseW * zoom) - max(0f, pageX())) / s - 60 * dp / s
     }
 
-    /** Handwriting / drawings that came back from the computer: placed where you are looking (or at
-     *  `anchor`), on the ruled lines if the notebook has them, and selected so they can be moved. */
-    fun placeStrokes(list: List<Stroke>, base: Float?, anchor: Triple<Int, Float, Float>?, ruleIn: FloatArray? = null) {
-        val d = doc ?: return
-        if (list.isEmpty()) return
-        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
-        for (s in list) { var k = 0; while (k < s.pts.size) { x0 = min(x0, s.pts[k]); x1 = max(x1, s.pts[k]); y0 = min(y0, s.pts[k + 1]); y1 = max(y1, s.pts[k + 1]); k += 3 } }
-        val spot = anchor ?: visibleSpot() ?: return
-        val pg = spot.first; val sz = d.pdf.sizes[pg]
-        var ox = spot.second.coerceIn(4f, max(4f, sz[0] - (x1 - x0) - 4))
-        var oy = spot.third.coerceIn(4f, max(4f, sz[1] - (y1 - y0) - 4))
-        val rule = ruleIn ?: Paper.parse(d.template)?.rule(sz[1])
-        if (rule != null && base != null) {
-            val b = base - y0
-            val kmax = floor((rule[2] - rule[0]) / rule[1] + 0.01f).toInt().coerceAtLeast(0)
-            var k = Math.round((oy + b - rule[0]) / rule[1])
-            while (k > 0 && rule[0] + k * rule[1] - b + (y1 - y0) > sz[1] - 4) k--
-            while (k < kmax && rule[0] + k * rule[1] - b < 2) k++
-            oy = rule[0] + k.coerceIn(0, kmax) * rule[1] - b - 0.8f
-        }
-        for (s in list) { s.pg = pg; var k = 0; while (k < s.pts.size) { s.pts[k] += ox - x0; s.pts[k + 1] += oy - y0; k += 3 }; s.touch() }
-        d.doOps(listOf(Op.Add(list)), listOf(Op.Del(list.map { it.id })))
-        select(list.map { it.id }, pg)
-    }
 
     /** A picture onto the page: around the screen point (atX, atY), or in the middle of the screen. */
     fun placePicture(src: String, w: Float, h: Float, atX: Float = -1f, atY: Float = -1f) {
@@ -1781,7 +2031,7 @@ class NoteView(ctx: Context) : View(ctx) {
     }
 
     /** A picture of what the view shows (rect in view pixels; null = all of it). */
-    fun snapshot(rect: android.graphics.Rect?, cb: (Bitmap?) -> Unit) {
+    fun snapshot(rect: android.graphics.Rect?, scale: Float = 1f, cb: (Bitmap?) -> Unit) {
         val win = (context as? android.app.Activity)?.window ?: run { cb(null); return }
         if (width == 0 || height == 0) { cb(null); return }
         val loc = IntArray(2); getLocationInWindow(loc)
@@ -1789,18 +2039,12 @@ class NoteView(ctx: Context) : View(ctx) {
         r.intersect(0, 0, width, height)
         if (r.width() < 4 || r.height() < 4) { cb(null); return }
         r.offset(loc[0], loc[1])
-        val bmp = Bitmap.createBitmap(r.width(), r.height(), Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(max(1, (r.width() * scale).toInt()), max(1, (r.height() * scale).toInt()), Bitmap.Config.ARGB_8888)
         try {
             android.view.PixelCopy.request(win, r, bmp, { res -> cb(if (res == android.view.PixelCopy.SUCCESS) bmp else null) }, android.os.Handler(android.os.Looper.getMainLooper()))
         } catch (e: Exception) { cb(null) }
     }
 
-    /** Where to put something new: page index and a point (page points) near the top-left of what is visible. */
-    fun visibleSpot(): Triple<Int, Float, Float>? {
-        if (doc == null || tops.isEmpty()) return null
-        val pg = pageAt(height / 2f); val s = pageScale(pg)
-        return Triple(pg, (max(pageX(), 0f) + 30 * dp - pageX()) / s, (max(pageY(pg), 0f) + 50 * dp - pageY(pg)) / s)
-    }
     fun select(ids: Collection<String>, pg: Int) {
         selIds.clear(); selIds.addAll(ids); selPg = pg; selDx = 0f; selDy = 0f; selF = 1f
         selBoxScreen()?.let { android.util.Log.i("SideTab", "selected box ${it.left.toInt()} ${it.top.toInt()} ${it.right.toInt()} ${it.bottom.toInt()}") }
@@ -1815,9 +2059,14 @@ private const val AHEAD_MS = 9f
  *  not hovering) this long ... */
 private const val FOLD_AWAY_MS = 1200L
 /** ... or once this many are waiting (each is drawn on its own every frame until then). */
-private const val FOLD_MAX_FRESH = 80
-/** At most this many strokes in a page's recent-strokes texture; then the page texture is made again. */
+private const val FOLD_MAX_FRESH = 24
+/** At most this many strokes in a page's recent-strokes pieces; then the page texture is made again
+ *  (once the pen has gone away: while it is near, the pieces simply grow). */
 private const val RECENT_MAX = 150
+/** strokes in one piece of a page's recent-strokes texture */
+private const val RECENT_PIECE = 40
+/** segments in one recorded piece of the stroke being written */
+private const val LIVE_PIECE = 48
 /** the turning handle of a selection: this far (dp) above its box */
 private const val ROT_UP = 30f
 private const val GRAB_NONE = -1

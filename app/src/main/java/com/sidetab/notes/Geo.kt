@@ -42,8 +42,9 @@ object Geo {
 
 /** Pictures pasted into notes (kept next to the PDF in .sidetab/img). Loaded off the main thread. */
 object Pictures {
-    private val cache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
-        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Bitmap>?) = size > 24
+    // bounded by memory, not by count (24 photos at full size were over a gigabyte)
+    private val cache = object : android.util.LruCache<String, Bitmap>(96 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private val loading = HashSet<String>()
     private val main = Handler(Looper.getMainLooper())
@@ -53,7 +54,7 @@ object Pictures {
     fun get(d: OpenDoc, src: String?, loaded: () -> Unit): Bitmap? {
         src ?: return null
         val key = d.rel + "|" + src
-        cache[key]?.let { return it }
+        cache.get(key)?.let { return it }
         if (!loading.add(key)) return null
         d.store.ioHandler.post {
             val f = file(d, src)
@@ -62,13 +63,16 @@ object Pictures {
                 try {
                     val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(f.path, o)
-                    val o2 = BitmapFactory.Options().apply { inSampleSize = max(1, max(o.outWidth, o.outHeight) / 2200) }
+                    // halved until the long side is at most 2200 px (a picture on a page never needs more)
+                    var k = 1
+                    while (max(o.outWidth, o.outHeight) / k > 2200) k *= 2
+                    val o2 = BitmapFactory.Options().apply { inSampleSize = k }
                     b = BitmapFactory.decodeFile(f.path, o2)
                 } catch (e: Throwable) { b = null }
             }
             main.post {
                 loading.remove(key)
-                if (b != null) { cache[key] = b; loaded() }
+                if (b != null) { cache.put(key, b); loaded() }
             }
         }
         return null

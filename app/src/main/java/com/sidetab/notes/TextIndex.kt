@@ -16,7 +16,8 @@ import java.util.concurrent.Executors
 class TextIndex(private val store: Store) {
     class Hit(val rel: String, val page: Int, val snippet: String)
 
-    private val exec = Executors.newSingleThreadExecutor()
+    private val exec = Executors.newSingleThreadExecutor { r -> Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }, "index") }
+    fun close() { exec.shutdownNow() }
     private val main = Handler(Looper.getMainLooper())
     private val cache = HashMap<String, List<String>>()
     @Volatile private var gen = 0
@@ -26,7 +27,7 @@ class TextIndex(private val store: Store) {
     /** Reads the text of PDFs that are new or changed. Call whenever the library may have grown. */
     fun build() {
         if (Build.VERSION.SDK_INT < 35) return
-        exec.execute { for (it in store.list()) try { pages(it) } catch (e: Throwable) { } }
+        if (!exec.isShutdown) exec.execute { for (it in store.list()) try { pages(it) } catch (e: Throwable) { } }
     }
 
     private fun pages(it: Store.Item): List<String> {
@@ -63,7 +64,7 @@ class TextIndex(private val store: Store) {
         val g = ++gen
         val words = norm(query).split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty() || words.joinToString("").length < 2) { cb(emptyList()); return }
-        exec.execute {
+        if (!exec.isShutdown) exec.execute {
             val hits = ArrayList<Hit>()
             for (it in store.list()) {
                 if (g != gen || hits.size >= 60) break
@@ -84,7 +85,10 @@ class TextIndex(private val store: Store) {
     }
 
     companion object {
-        fun norm(s: String): String = Normalizer.normalize(s, Normalizer.Form.NFC).lowercase().replace(Regex("\\s+"), " ").trim()
+        /** Ⅱ, ㎏-like signs, full-width letters and 𝑅: found by what one types for them (II, R). Only these --
+         *  the same done to ㄱㄴㄷ would turn them into other letters, and the search by initials needs them. */
+        private val SIGNS = Regex("[\\u2100-\\u2188\\u2460-\\u24FF\\u3380-\\u33DF\\uFF01-\\uFF5E\\x{1D400}-\\x{1D7FF}]+")
+        fun norm(s: String): String = SIGNS.replace(Normalizer.normalize(s, Normalizer.Form.NFC)) { Normalizer.normalize(it.value, Normalizer.Form.NFKC) }.lowercase().replace(Regex("\\s+"), " ").trim()
 
         private const val CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
         /** 한글 -> 초성만 ("기말고사" -> "ㄱㅁㄱㅅ"); other characters stay. */

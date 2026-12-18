@@ -73,7 +73,7 @@ class PictureImport(private val act: MainActivity) {
     }
 
     /** Copied text: written out as a picture (the pages hold ink and pictures, not typed text). */
-    fun insertText(text: String, x: Float = -1f, y: Float = -1f, msg: String = "복사한 글자를 그림으로 넣었어요.") {
+    fun insertText(text: String, x: Float = -1f, y: Float = -1f) {
         val d = act.doc ?: run { act.toast("먼저 PDF나 노트를 여세요."); return }
         val k = 3f                                          // pixels per page point
         val wPt = (act.view.visibleWidthPt() * 0.8f).coerceIn(120f, 420f)
@@ -81,14 +81,14 @@ class PictureImport(private val act: MainActivity) {
             var bmp: Bitmap? = null
             val src = try {
                 val p = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { color = 0xFF111111.toInt(); textSize = 11f * k }
-                val t = if (text.length > 6000) text.substring(0, 6000) + "…" else text
+                val t = if (text.length > 4000) text.substring(0, 4000) + "…" else text
                 val maxW = (wPt * k).toInt()
                 var lay = StaticLayout.Builder.obtain(t, 0, t.length, p, maxW).setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(0f, 1.3f).build()
                 var used = 0f
                 for (i in 0 until lay.lineCount) used = max(used, lay.getLineWidth(i))
                 val bw = min(maxW, used.toInt() + 2).coerceAtLeast(8)
                 if (bw < maxW) lay = StaticLayout.Builder.obtain(t, 0, t.length, p, bw).setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(0f, 1.3f).build()
-                val b = Bitmap.createBitmap(bw, min(lay.height, 9000).coerceAtLeast(8), Bitmap.Config.ARGB_8888)
+                val b = Bitmap.createBitmap(bw, min(lay.height, 6000).coerceAtLeast(8), Bitmap.Config.ARGB_8888)
                 lay.draw(Canvas(b))
                 bmp = b
                 save(d, b)
@@ -96,27 +96,8 @@ class PictureImport(private val act: MainActivity) {
             main.post {
                 val b = bmp
                 if (b == null || src == null) { act.toast("글자를 넣지 못했어요."); return@post }
-                place(d, src, b.width / k, b.height / k, x, y, msg)
+                place(d, src, b.width / k, b.height / k, x, y, "복사한 글자를 그림으로 넣었어요.")
             }
-        }
-    }
-
-    /** One line of text as a picture in the document's picture folder (the math memo's answer):
-     *  `size` = the height of its letters in page points. Gives (src, width, height) in page points. */
-    fun lineOfText(d: OpenDoc, text: String, size: Float, color: Int, done: (Triple<String, Float, Float>?) -> Unit) {
-        val k = 4f
-        d.store.ioHandler.post {
-            val res = try {
-                val p = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply { this.color = color; textSize = size * 1.25f * k }
-                val t = text.lines().joinToString(" ").take(300)
-                val w = (p.measureText(t) + 2 * k).toInt().coerceIn(8, 6000)
-                val fm = p.fontMetrics
-                val h = (fm.descent - fm.ascent + 2 * k).toInt().coerceAtLeast(8)
-                val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                Canvas(b).drawText(t, k, k - fm.ascent, p)
-                save(d, b)?.let { Triple(it, w / k, h / k) }
-            } catch (e: Throwable) { null }
-            main.post { done(res) }
         }
     }
 

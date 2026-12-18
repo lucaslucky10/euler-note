@@ -25,7 +25,8 @@ class PagePanel(private val act: MainActivity) {
     private val count = Ui.text(act, "", 13.5f, Pal.MUTED)
     private val list = ListView(act).apply { divider = null; dividerHeight = 0; isVerticalScrollBarEnabled = false; selector = android.graphics.drawable.ColorDrawable(0); cacheColorHint = 0 }
     private val main = Handler(Looper.getMainLooper())
-    private val pool = Executors.newSingleThreadExecutor()
+    private val pool = Executors.newSingleThreadExecutor { r -> Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }, "pages") }
+    fun close() { pool.shutdownNow() }
     private val thumbs = LruCache<Int, Bitmap>(48)
     private val asked = HashSet<Int>()
     private val stale = HashSet<Int>()
@@ -96,7 +97,7 @@ class PagePanel(private val act: MainActivity) {
         d.pdf.render(i, k, null, { g == gen }) { bmp ->
             if (g != gen || doc !== d) { asked.remove(i); bmp.recycle(); return@render }
             val strokes = d.notes.page(i).toList()          // (strokes are never changed in place)
-            pool.execute {
+            if (!pool.isShutdown) pool.execute {
                 try { if (strokes.isNotEmpty()) { val c = Canvas(bmp); c.scale(k, k); Thumbs.drawInk(c, strokes, k) } } catch (e: Throwable) { }
                 main.post {
                     asked.remove(i)
@@ -113,6 +114,7 @@ class PagePanel(private val act: MainActivity) {
         val items = arrayListOf(
             Dlg.Item("위에 쪽 추가", icon = Icons.PAGE_PLUS) { act.editPages("above", i) },
             Dlg.Item("아래에 쪽 추가", icon = Icons.PAGE_PLUS) { act.editPages("below", i) },
+            Dlg.Item("아래에 다른 양식으로 쪽 추가 (모눈·줄·점…)", icon = Icons.PAGE_PLUS) { act.addPageWithPaper("below", i) },
             Dlg.Item("쪽 복제 (필기 포함)", icon = Icons.COPY) { act.editPages("dup", i) })
         if (d.pdf.pageCount > 1) items.add(Dlg.Item("쪽 삭제", danger = true, icon = Icons.TRASH, sep = true) { act.editPages("del", i) })
         act.dlg.menu(anchor, items)
@@ -158,6 +160,7 @@ class PagePanel(private val act: MainActivity) {
             more.setOnClickListener { if (page >= 0) menu(more, page) }
             plus.isClickable = true; Ui.press(plus)
             plus.setOnClickListener { doc?.let { d -> act.editPages("below", d.pdf.pageCount - 1) } }
+            plus.setOnLongClickListener { doc?.let { d -> act.addPageWithPaper("below", d.pdf.pageCount - 1) }; true }
         }
         fun mark(v: Boolean) { pic.on = v; pic.invalidate(); num.setTextColor(if (v) Pal.ACCENT else Pal.MUTED); num.typeface = if (v) Ui.MEDIUM else android.graphics.Typeface.DEFAULT }
         fun bind(i: Int, n: Int, d: OpenDoc) {

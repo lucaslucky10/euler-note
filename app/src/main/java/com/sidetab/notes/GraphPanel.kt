@@ -260,10 +260,117 @@ class GraphView(ctx: Context) : View(ctx) {
     })
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        // (the hand that rests on it while the pen writes the formula above)
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && InkPad.penNear()) return true
         parent?.requestDisallowInterceptTouchEvent(true)
         scaler.onTouchEvent(ev)
         if (!scaler.isInProgress) taps.onTouchEvent(ev)
         return true
+    }
+}
+
+/** Where a formula is written by hand in the graph card. The whole formula of one row is written
+ *  here; it is read a moment after the pen lifts (MathInk) and put into the row. */
+class InkPad(ctx: Context) : View(ctx) {
+    companion object {
+        /** when a pen last touched or hovered over a pad: a hand resting on the screen while writing
+         *  must not move the graph or close the card */
+        @Volatile var penAt = 0L
+        fun penNear() = android.os.SystemClock.uptimeMillis() - penAt < 1500
+    }
+    private val dp = resources.displayMetrics.density
+    val strokes = ArrayList<MathLayout.S>()
+    private val paths = ArrayList<Path>()
+    private var cur: Path? = null
+    private val px = ArrayList<Float>(); private val py = ArrayList<Float>(); private val pt = ArrayList<Long>()
+    private var n = 0
+    var label = "y ="
+        set(v) { field = v; invalidate() }
+    var labelColor = Pal.ACCENT
+        set(v) { field = v; invalidate() }
+    var hint = "여기에 식을 손으로 쓰세요  ·  y= 는 안 써도 돼요"
+        set(v) { field = v; invalidate() }
+    /** a stroke was finished, or taken away */
+    var onChanged: (() -> Unit)? = null
+    /** the pen came down (a reading under way is not wanted any more) */
+    var onWriting: (() -> Unit)? = null
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val guide = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; pathEffect = android.graphics.DashPathEffect(floatArrayOf(6f, 6f), 0f) }
+    private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    fun set(list: List<MathLayout.S>) {
+        strokes.clear(); strokes.addAll(list); paths.clear()
+        for (s in list) paths.add(pathOf(s.xs.toList(), s.ys.toList()))
+        n = (list.maxOfOrNull { it.n } ?: -1) + 1
+        invalidate()
+    }
+    fun undo() { if (strokes.isEmpty()) return; strokes.removeAt(strokes.size - 1); paths.removeAt(paths.size - 1); invalidate(); onChanged?.invoke() }
+    fun clear() { if (strokes.isEmpty()) return; strokes.clear(); paths.clear(); invalidate(); onChanged?.invoke() }
+
+    private fun pathOf(xs: List<Float>, ys: List<Float>): Path {
+        val p = Path()
+        if (xs.isEmpty()) return p
+        p.moveTo(xs[0], ys[0])
+        if (xs.size == 1) { p.lineTo(xs[0] + 0.5f, ys[0]); return p }
+        for (i in 1 until xs.size) p.quadTo(xs[i - 1], ys[i - 1], (xs[i - 1] + xs[i]) / 2, (ys[i - 1] + ys[i]) / 2)
+        p.lineTo(xs.last(), ys.last())
+        return p
+    }
+
+    override fun onHoverEvent(ev: MotionEvent): Boolean {
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) penAt = android.os.SystemClock.uptimeMillis()
+        return super.onHoverEvent(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        val stylus = ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+        if (stylus) penAt = android.os.SystemClock.uptimeMillis()
+        else if (penNear() && cur == null) return true          // the hand resting while the pen writes
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                requestUnbufferedDispatch(ev)
+                parent?.requestDisallowInterceptTouchEvent(true)
+                px.clear(); py.clear(); pt.clear()
+                px.add(ev.x); py.add(ev.y); pt.add(ev.eventTime)
+                cur = pathOf(px, py)
+                onWriting?.invoke()
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (cur == null) return true
+                for (h in 0 until ev.historySize) { px.add(ev.getHistoricalX(h)); py.add(ev.getHistoricalY(h)); pt.add(ev.getHistoricalEventTime(h)) }
+                px.add(ev.x); py.add(ev.y); pt.add(ev.eventTime)
+                cur = pathOf(px, py)
+                invalidate()
+            }
+            MotionEvent.ACTION_UP -> {
+                val c = cur ?: return true
+                cur = null
+                px.add(ev.x); py.add(ev.y); pt.add(ev.eventTime)
+                strokes.add(MathLayout.S(px.toFloatArray(), py.toFloatArray(), pt.toLongArray(), n++))
+                paths.add(c)
+                invalidate()
+                onChanged?.invoke()
+            }
+            MotionEvent.ACTION_CANCEL -> { cur = null; invalidate() }
+        }
+        return true
+    }
+
+    override fun onDraw(c: Canvas) {
+        // a line to write along
+        guide.color = Pal.LINE; guide.strokeWidth = 1.2f * dp
+        val gy = height * 0.68f
+        c.drawLine(56 * dp, gy, width - 14 * dp, gy, guide)
+        tp.color = labelColor; tp.textSize = 17 * dp; tp.typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+        c.drawText(label, 12 * dp, gy - 4 * dp, tp)
+        if (strokes.isEmpty() && cur == null) {
+            tp.color = Pal.MUTED; tp.textSize = 14 * dp; tp.typeface = Typeface.DEFAULT
+            c.drawText(hint, 60 * dp, height * 0.42f, tp)
+        }
+        ink.color = Pal.TEXT; ink.strokeWidth = 2.6f * dp
+        for (p in paths) c.drawPath(p, ink)
+        cur?.let { c.drawPath(it, ink) }
     }
 }
 
@@ -277,6 +384,16 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
     private lateinit var info: TextView
     private val fields = ArrayList<EditText>()
     private var lastFocus: EditText? = null
+    // ---- writing the formula by hand ----
+    private var pad: InkPad? = null
+    private var padBox: View? = null
+    private lateinit var alts: LinearLayout
+    private var target: EditText? = null                         // the row the pad writes into
+    private val inkOf = HashMap<EditText, List<MathLayout.S>>()   // what was written for each row
+    private var reader: MathInk? = null
+    private var readGen = 0
+    private val readRun = Runnable { readNow() }
+    private val main = Handler(Looper.getMainLooper())
 
     val showing get() = layer != null
 
@@ -284,6 +401,8 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
         val l = layer ?: return
         layer = null
         save()
+        main.removeCallbacks(readRun); readGen++
+        reader?.close(); reader = null; pad = null; padBox = null; target = null; inkOf.clear()
         (act.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(l.windowToken, 0)
         l.animate().alpha(0f).setDuration(140).withEndAction { root.removeView(l) }
     }
@@ -294,7 +413,7 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
     fun show(given: List<String>? = null) {
         if (layer != null) { if (given == null) return; close() }
         val l = FrameLayout(act).apply { setBackgroundColor(Pal.DIM); isClickable = true; elevation = 40 * dp; alpha = 0f }
-        l.setOnClickListener { close() }
+        l.setOnClickListener { if (!InkPad.penNear()) close() }
         val card = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL; background = Ui.round(Pal.CARD, 28f, act); isClickable = true
             setPadding((18 * dp).toInt(), (14 * dp).toInt(), (18 * dp).toInt(), (16 * dp).toInt())
@@ -304,6 +423,8 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
         // title
         val head = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
         head.addView(Ui.text(act, "그래프", 20f, Pal.TEXT).apply { typeface = Ui.MEDIUM; setPadding((4 * dp).toInt(), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        val penBtn = IconView(act, Icons.PEN, 40)
+        head.addView(penBtn)
         head.addView(IconView(act, Icons.CLOSE, 40).apply { setOnClickListener { close() } })
         card.addView(head)
 
@@ -314,6 +435,40 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
         card.addView(rowsScroll, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (6 * dp).toInt() })
         val saved = try { JSONArray(prefs.getString("graphFns", "[]")).let { a -> (0 until a.length()).map { a.getString(it) } } } catch (e: Exception) { emptyList() }
         for (s in (given ?: saved).ifEmpty { listOf("x^2 - 2x - 3") }.take(6)) addRow(s)
+
+        // the formula written by hand
+        val pb = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val padRow = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
+        val p = InkPad(act).apply { background = Ui.roundLine(Pal.CARD, 16f, Pal.LINE, act) }
+        padRow.addView(p, LinearLayout.LayoutParams(0, (132 * dp).toInt(), 1f))
+        val side = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        side.addView(IconView(act, Icons.UNDO, 44).apply { setOnClickListener { p.undo() } })
+        side.addView(IconView(act, Icons.TRASH, 44).apply { setOnClickListener { p.clear() } })
+        padRow.addView(side, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = (4 * dp).toInt() })
+        pb.addView(padRow)
+        alts = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
+        pb.addView(HorizontalScrollView(act).apply { isHorizontalScrollBarEnabled = false; addView(alts) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (4 * dp).toInt() })
+        card.addView(pb, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+        pad = p; padBox = pb
+        // the pen on the pad: no field keeps the keyboard (or Android's writing into a field) around
+        card.isFocusableInTouchMode = true
+        p.onWriting = {
+            main.removeCallbacks(readRun); readGen++
+            if (fields.any { it.hasFocus() }) {
+                card.requestFocus()
+                (act.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(card.windowToken, 0)
+            }
+        }
+        p.onChanged = { target?.let { inkOf[it] = p.strokes.toList() }; main.removeCallbacks(readRun); main.postDelayed(readRun, 350) }
+        fun showPad(on: Boolean) {
+            pb.visibility = if (on) View.VISIBLE else View.GONE
+            for (f in fields) penIntoField(f)
+            penBtn.alpha = if (on) 1f else 0.45f
+            if (on) wakeReader()
+        }
+        showPad(prefs.getBoolean("graphInk", true))
+        penBtn.setOnClickListener { val on = pb.visibility != View.VISIBLE; prefs.edit().putBoolean("graphInk", on).apply(); showPad(on) }
+        aim(fields.first())
 
         // keys that a keyboard does not have at hand
         val keys = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -326,7 +481,7 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
                 setOnClickListener { type(if (kx.length > 1) "$kx(" else if (kx == "√") "√(" else kx) }
             }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = (6 * dp).toInt() })
         }
-        val addBtn = Ui.button(act, "+ 함수", Pal.SEL, Pal.ACCENT) { if (fields.size < 6) { addRow(""); fields.last().requestFocus(); update() } else act.toast("함수는 여섯 개까지 그릴 수 있어요.") }
+        val addBtn = Ui.button(act, "+ 함수", Pal.SEL, Pal.ACCENT) { if (fields.size < 6) { addRow(""); if (padBox?.visibility == View.VISIBLE) aim(fields.last()) else fields.last().requestFocus(); update() } else act.toast("함수는 여섯 개까지 그릴 수 있어요.") }
         val keyRow = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
         keyRow.addView(HorizontalScrollView(act).apply { isHorizontalScrollBarEnabled = false; addView(keys) }, LinearLayout.LayoutParams(0, -2, 1f))
         keyRow.addView(addBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = (8 * dp).toInt() })
@@ -375,6 +530,7 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
             if (lp.bottomMargin != want) { lp.bottomMargin = want; lp.topMargin = if (ime > 0) (6 * dp).toInt() else (22 * dp).toInt(); card.layoutParams = lp }
             // with the keyboard up there is little room: the notes under the graph make way for it
             infoBox.visibility = if (ime > 0) View.GONE else View.VISIBLE
+            if (ime > 0) pb.visibility = View.GONE else if (prefs.getBoolean("graphInk", true)) pb.visibility = View.VISIBLE
             put.visibility = if (ime > 0) View.GONE else View.VISIBLE
             ins
         }
@@ -387,7 +543,8 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
     private fun addRow(value: String) {
         val i = fields.size
         val row = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
-        row.addView(DotView(act, GraphView.COLORS[i % GraphView.COLORS.size], 12f, 30))
+        val dot = DotView(act, GraphView.COLORS[i % GraphView.COLORS.size], 12f, 30)
+        row.addView(dot)
         row.addView(Ui.text(act, "y =", 16f, Pal.TEXT2).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC); setPadding((2 * dp).toInt(), 0, (8 * dp).toInt(), 0) })
         val f = act.dlg.field("x에 대한 식  (예: x^2 - 3x + 2,  2sin(x),  1/x)", value).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
@@ -399,18 +556,87 @@ class GraphPanel(private val act: MainActivity, private val root: FrameLayout) {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
-            setOnFocusChangeListener { v, has -> if (has) lastFocus = v as EditText }
+            setOnFocusChangeListener { v, has -> if (has) { lastFocus = v as EditText; aim(v) } }
         }
         fields.add(f)
+        penIntoField(f)
+        dot.setOnClickListener { aim(f) }
         row.addView(f, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(IconView(act, Icons.CLOSE, 36).apply { alpha = 0.55f; setOnClickListener {
-            if (fields.size == 1) f.setText("") else { fields.remove(f); rows.removeView(row); if (lastFocus === f) lastFocus = null; recolor(); update() }
+            inkOf.remove(f)
+            if (fields.size == 1) { f.setText(""); if (target === f) pad?.set(emptyList()) }
+            else { fields.remove(f); rows.removeView(row); if (lastFocus === f) lastFocus = null; if (target === f) { target = null; aim(fields.first()) }; recolor(); update() }
         } })
         rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (4 * dp).toInt() })
     }
 
     private fun recolor() {
         for (i in 0 until rows.childCount) ((rows.getChildAt(i) as LinearLayout).getChildAt(0) as DotView).apply { color = GraphView.COLORS[i % GraphView.COLORS.size]; invalidate() }
+        target?.let { t -> pad?.labelColor = GraphView.COLORS[fields.indexOf(t).coerceAtLeast(0) % GraphView.COLORS.size] }
+    }
+
+    /** While the pad is out, the pen writes there only: Android's own writing into a text field (which
+     *  starts when a stroke begins near the field, just above the pad) would take the stroke away and
+     *  bring up the keyboard. Without the pad it is left on. */
+    private fun penIntoField(f: EditText) {
+        val pad = prefs.getBoolean("graphInk", true)
+        if (android.os.Build.VERSION.SDK_INT >= 33) f.isAutoHandwritingEnabled = !pad
+        // (and its writing area no larger than the field: by default it reaches into the pad)
+        if (android.os.Build.VERSION.SDK_INT >= 34) { val m = if (pad) 0f else 10 * dp; f.setHandwritingBoundsOffsets(m, m, m, m) }
+    }
+
+    /** the pad now writes into row f (what was written for it before comes back) */
+    private fun aim(f: EditText) {
+        val p = pad ?: return
+        if (target === f) return
+        target?.let { inkOf[it] = p.strokes.toList() }
+        target = f
+        main.removeCallbacks(readRun); readGen++
+        p.set(inkOf[f] ?: emptyList())
+        val i = fields.indexOf(f).coerceAtLeast(0)
+        p.labelColor = GraphView.COLORS[i % GraphView.COLORS.size]
+        p.label = if (fields.size > 1) "y${"₁₂₃₄₅₆"[i]} =" else "y ="
+        showAlts(emptyList())
+    }
+
+    /** the recognizer, ready ahead (the first time its model is downloaded) */
+    private fun wakeReader() {
+        val r = reader ?: MathInk().also { reader = it }
+        if (r.state == 2) return
+        val p = pad
+        main.postDelayed({ if (r.state == 1 && pad === p) p?.hint = "손글씨 인식 준비 중이에요 (처음 한 번 약 20MB를 받아요)…" }, 400)
+        r.prepare { ok ->
+            if (pad !== p) return@prepare
+            p?.hint = if (ok) "여기에 식을 손으로 쓰세요  ·  y= 는 안 써도 돼요" else "손글씨 인식을 준비하지 못했어요. 인터넷에 연결한 뒤 다시 써 보세요."
+            if (ok && p != null && p.strokes.isNotEmpty()) readNow()
+        }
+    }
+
+    private fun readNow() {
+        val p = pad ?: return; val f = target ?: return
+        val list = p.strokes.toList()
+        val g = ++readGen
+        if (list.isEmpty()) { f.setText(""); showAlts(emptyList()); return }
+        val r = reader ?: MathInk().also { reader = it }
+        if (r.state != 2) { wakeReader(); return }
+        r.read(list, p.width.toFloat(), p.height.toFloat()) { res ->
+            if (g != readGen || layer == null || target !== f || res.isEmpty()) return@read
+            f.setText(res[0]); f.setSelection(f.text.length)
+            showAlts(res.drop(1))
+        }
+    }
+
+    /** other ways to read what was written: one tap takes it */
+    private fun showAlts(l: List<String>) {
+        alts.removeAllViews()
+        if (l.isEmpty()) return
+        alts.addView(Ui.text(act, "혹시", 13f, Pal.MUTED).apply { setPadding((4 * dp).toInt(), 0, (8 * dp).toInt(), 0) })
+        for (t in l.take(3)) alts.addView(TextView(act).apply {
+            text = t; textSize = 14f; setTextColor(Pal.TEXT); includeFontPadding = false; isClickable = true
+            background = Ui.rippled(Pal.CARD2, 14f, act)
+            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+            setOnClickListener { target?.let { f -> f.setText(t); f.setSelection(t.length) }; showAlts(emptyList()) }
+        }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = (6 * dp).toInt() })
     }
 
     private fun type(s: String) {

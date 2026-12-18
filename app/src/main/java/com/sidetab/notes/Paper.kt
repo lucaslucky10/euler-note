@@ -58,6 +58,35 @@ class Paper(val kind: String, val pitch: Float) {
         }
     }
 
+    /** The same paper as PDF drawing operators for a page of w x h points (PDF space: y goes up). */
+    fun pdfOps(w: Float, h: Float): String {
+        val b = StringBuilder()
+        fun n(v: Float) = String.format(Locale.US, "%.2f", v)
+        fun line(x0: Float, y0: Float, x1: Float, y1: Float) { b.append(n(x0)).append(' ').append(n(h - y0)).append(" m ").append(n(x1)).append(' ').append(n(h - y1)).append(" l\n") }
+        fun pen(r: Int, g: Int, bl: Int, width: Float) { b.append(n(r / 255f)).append(' ').append(n(g / 255f)).append(' ').append(n(bl / 255f)).append(" RG ").append(n(width)).append(" w\n") }
+        when (kind) {
+            "lined" -> { pen(153, 171, 199, 0.6f); var y = LINED_TOP; while (y < h - 40) { line(40f, y, w - 40, y); y += pitch }; b.append("S\n") }
+            "grid" -> {
+                pen(178, 191, 212, 0.5f)
+                var x = pitch; while (x < w - 1) { line(x, 0f, x, h); x += pitch }
+                var y = pitch; while (y < h - 1) { line(0f, y, w, y); y += pitch }
+                b.append("S\n")
+            }
+            "dot" -> {
+                pen(140, 152, 176, 1.5f); b.append("1 J\n")
+                var y = pitch
+                while (y < h - 1) { var x = pitch; while (x < w - 1) { line(x, y, x, y); x += pitch }; y += pitch }
+                b.append("S\n")
+            }
+            "cornell" -> {
+                val bottom = h - CORNELL_SUMMARY
+                pen(153, 171, 199, 0.6f); var y = CORNELL_TOP + pitch; while (y < bottom - 2) { line(40f, y, w - 40, y); y += pitch }; b.append("S\n")
+                pen(112, 133, 168, 1.0f); line(40f, CORNELL_TOP, w - 40, CORNELL_TOP); line(CORNELL_CUE, CORNELL_TOP, CORNELL_CUE, bottom); line(40f, bottom, w - 40, bottom); b.append("S\n")
+            }
+        }
+        return b.toString()
+    }
+
     companion object {
         const val MM = 72f / 25.4f
         const val LINED_TOP = 90f

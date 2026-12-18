@@ -8,13 +8,13 @@ import java.io.File
 class OpenDoc(val store: Store, val file: File) {
     val rel: String = store.rel(file)
     val name: String = Store.title(file.name)
-    /** A HWP document: shown through the PDF a computer made of it. It can be written on, but that
-     *  ink lives only while it is open: nothing is saved or sent. */
+    /** A HWP document: shown through the PDF the laptop made of it. What is written on it is kept beside
+     *  it and travels like that of any PDF; only its pages cannot be changed. */
     val hwp: Boolean = store.isHwp(file)
     private val t0 = android.os.SystemClock.elapsedRealtime()
-    val pdf = PdfSource(store.viewFile(file))
+    val pdf = PdfSource(store.viewFile(file), File(File(file.parentFile, ".sidetab"), file.name + ".sizes"))
     private val t1 = android.os.SystemClock.elapsedRealtime()
-    val notes: Notes = if (hwp) Notes() else store.loadNotes(file)
+    val notes: Notes = store.loadNotes(file)
     init { android.util.Log.i("SideTab", "open ${file.name}: pdf ${t1 - t0} ms (${pdf.pageCount} pages), notes ${android.os.SystemClock.elapsedRealtime() - t1} ms (${notes.strokes.size} strokes)") }
     val template: String = if (hwp) "" else store.template(file)
     private val undoStack = ArrayDeque<Pair<List<Op>, List<Op>>>()
@@ -28,6 +28,10 @@ class OpenDoc(val store: Store, val file: File) {
     /** set while a freshly written pen stroke is being added: the other views draw just that stroke
      *  on top instead of making the page's ink again */
     var hint: Stroke? = null
+    /** true while the views hear of an edit that came from elsewhere (the laptop, another copy):
+     *  they may draw it a moment later, when the pen is not about to write */
+    var fromRemote = false
+        private set
     private fun changed(pages: Set<Int>) { for (w in watchers.toList()) if (w !== quiet) w(pages) }
     /** every edit made here (for sending to the computers) */
     var onOp: ((Op) -> Unit)? = null
@@ -47,19 +51,22 @@ class OpenDoc(val store: Store, val file: File) {
         }
     }
 
+    /** closed: edits that still come (a stroke finished in the moment the document was being opened anew)
+     *  are not taken -- they would be written over what the new copy writes */
+    @Volatile var closed = false
+        private set
+
     private fun exec(ops: List<Op>) {
+        if (closed) { android.util.Log.w("SideTab", "edit after close of $name: not taken"); return }
         val pages = HashSet<Int>()
         for (op in ops) {
             pages.addAll(notes.apply(op))
-            if (hwp) continue
             store.journal(file, op)        // on disk at once
             onOp?.invoke(op)
         }
-        if (!hwp) {
-            dirty = true
-            main.removeCallbacks(saver)
-            main.postDelayed(saver, 6000)
-        }
+        dirty = true
+        main.removeCallbacks(saver)
+        main.postDelayed(saver, 6000)
         android.util.Log.i("SideTab", "edit: ${ops.joinToString { if (it is Op.Add) "+${it.strokes.size}" else "-${(it as Op.Del).ids.size}" }} -> ${notes.strokes.size} strokes")
         changed(pages)
     }
@@ -98,22 +105,27 @@ class OpenDoc(val store: Store, val file: File) {
         undoStack.clear(); redoStack.clear(); onUndoState?.invoke()
     }
 
-    /** An edit that came from a computer (someone wrote there, or a merge). */
+    /** An edit made on the laptop. */
     fun applyRemote(op: Op) {
-        if (hwp) return
-        val pages = notes.apply(op)
-        store.journal(file, op)
+        if (closed) return
+        // one new stroke: the views draw it on top, like one written here
+        val one = (op as? Op.Add)?.strokes?.singleOrNull()?.takeIf { it.isInk && it.id !in notes.strokes }
+        val (pages, took) = notes.applyRemote(op)
+        took ?: return
+        store.journal(file, took)
         dirty = true
         main.removeCallbacks(saver); main.postDelayed(saver, 6000)
-        changed(pages)
+        hint = one; fromRemote = true
+        try { changed(pages) } finally { hint = null; fromRemote = false }
     }
 
     /** Another copy of these notes joined in. */
     fun mergeRemote(other: Notes): Boolean {
-        if (hwp || !notes.merge(other)) return false
+        if (closed || !notes.merge(other)) return false
         dirty = true
         saveNow()
-        changed((0 until pdf.pageCount).toSet())
+        fromRemote = true
+        try { changed(notes.merged) } finally { fromRemote = false }
         return true
     }
 
@@ -121,17 +133,19 @@ class OpenDoc(val store: Store, val file: File) {
         if (!dirty) return
         dirty = false
         main.removeCallbacks(saver)
-        val snap = notes.snapshot(); val n = notes.strokes.size
+        val snap = notes.snapshotText(); val n = notes.strokes.size
         store.saveNotes(file) {
             val t = android.os.SystemClock.elapsedRealtime()
-            val js = snap().toString()
+            val js = snap()
             android.util.Log.i("SideTab", "save ${file.name}: $n strokes, ${js.length / 1024} KB in ${android.os.SystemClock.elapsedRealtime() - t} ms (off the main thread)")
             js
         }
     }
 
     fun close() {
+        if (closed) return
         saveNow()
+        closed = true
         pdf.close()
     }
 }

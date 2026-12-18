@@ -11,8 +11,10 @@ android {
         applicationId = "io.github.eulernote"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
+        // Galaxy Tabs are all 64-bit ARM: no native code for other processors in the app
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
         // the release key lives outside the repository: keystore.properties (not checked in) names it
@@ -40,8 +42,12 @@ android {
 }
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    // HTTPS to the Claude API (each user's own key, typed into the app; see Claude.kt)
+    // talking to the laptop app (SyncClient.kt)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // adding / removing pages of a PDF (PdfEdit.kt) and writing the handwriting into a PDF (PdfExport.kt)
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // reading a formula written by hand in the graph card, on the tablet itself (its language model,
+    // ~20 MB, is downloaded from Google once, the first time it is used)
+    implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
+    testImplementation("junit:junit:4.13.2")
 }

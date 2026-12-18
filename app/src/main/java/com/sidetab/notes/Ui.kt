@@ -29,7 +29,8 @@ object Icons {
     const val LASER = "M12 9.6a2.4 2.4 0 1 0 0 4.8a2.4 2.4 0 0 0 0-4.8z|M12 3v3|M12 18v3|M3 12h3|M18 12h3|M5.6 5.6l2.1 2.1|M16.3 16.3l2.1 2.1|M18.4 5.6l-2.1 2.1|M7.7 16.3l-2.1 2.1"
     const val ERASER = "M7 19h12|M5 15l8-9 6 6-6 7H9z"
     const val LASSO = "M12 5c4.5 0 8 2.2 8 5s-3.5 5-8 5-8-2.2-8-5 3.5-5 8-5z|M7 14c-1 2 0 4 2 5"
-    const val AILASSO = "M11 6c-4 0-7 2-7 4.6s3 4.6 7 4.6c3.2 0 5.9-1.3 6.7-3.2|M6.5 14.5c-1 2 0 3.6 2 4.5|M18.5 2.5l.9 2.2 2.2.9-2.2.9-.9 2.2-.9-2.2-2.2-.9 2.2-.9z"
+    /** a dashed box: a part of the page, as it looks */
+    const val REGION = "M4 7V4h3|M10.5 4h3|M17 4h3v3|M20 10.5v3|M20 17v3h-3|M13.5 20h-3|M7 20H4v-3|M4 13.5v-3"
     const val SEARCH = "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13z|M15.5 15.5L20 20"
     const val UNDO = "M8 7L4 11l4 4|M4 11h10a5 5 0 0 1 0 10h-3"
     const val REDO = "M16 7l4 4-4 4|M20 11H10a5 5 0 0 0 0 10h3"

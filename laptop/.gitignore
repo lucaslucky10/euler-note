@@ -1,0 +1,23 @@
+# the connection key and this laptop's settings
+config.json
+*.key
+# what the program keeps while it runs (notes stay beside the PDFs and in the notes folder, not here)
+data/
+cache/
+logs/
+hwpcache/
+imgcache/
+gone.json
+keep.json
+recent.json
+sent.json
+sync_state.json
+__pycache__/
+*.pyc
+# made by 설치.cmd / app/build.cmd
+app/*.exe
+app/*.dll
+app/python.txt
+# adb, if put here by hand
+host/platform-tools/
+*.zip
